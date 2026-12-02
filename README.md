@@ -1,0 +1,44 @@
+# Dove
+
+中文动态画面解说短视频的本地制作工作区，以 `dove-short-video` Skill 为核心：根据主题或原文生成分镜草稿，用户确认后用 MiniMax TTS 生成配音、用视频模型逐镜生成动态画面，最后由本地 FFmpeg 合成 9:16 竖屏 MP4 并烧录中文字幕。
+
+## 目录结构
+
+```
+docs/                            方案与调研文档
+  AI短视频生成平台-MVP方案.md      MVP 规格与工作流
+  视频画面生成方案调研.md          画面模型选型、API 规格与成本
+skills/dove-short-video/          Skill 源码
+  SKILL.md                        Skill 声明与使用说明
+  references/                     工作流、MiniMax API 约定
+  scripts/                        草稿、账本、配置等脚本
+  tests/                          单元测试
+.agents/skills/dove-short-video   Skill 的符号链接（指向 skills/）
+outputs/<task-id>/                本地任务产物（不入库）
+```
+
+## 使用方式
+
+1. 在支持 Skills 的工作区（如 Codex）中显式调用 `$dove-short-video`。
+2. 提供主题或已有文案，审阅并确认分镜草稿。
+3. 确认后按工作流生成配音、画面与成片；中断后可凭任务 ID 续做。
+4. 未得到明确确认前不会生成付费素材。
+
+## 配置
+
+在项目根目录创建 `.env`（已被 `.gitignore` 忽略）：
+
+```bash
+MINIMAX_API_KEY=你的密钥
+MINIMAX_API_BASE=https://api.minimax.io   # 国内账号用 https://api.minimax.cn
+```
+
+## 测试
+
+```bash
+python -m pytest skills/dove-short-video/tests
+```
+
+## 当前状态
+
+方案与 Skill 骨架阶段。付费提交、预算账本与远程任务恢复尚未实现，详见 [`skills/dove-short-video/SKILL.md`](skills/dove-short-video/SKILL.md)。

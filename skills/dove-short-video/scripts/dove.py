@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Local, offline draft and media pipeline for dove-short-video."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path.cwd()
+FPS = 30
+
+def fail(message):
+    raise ValueError(message)
+
+def read(path):
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+def atomic(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.tmp-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+            f.write('\n'); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+        d = os.open(path.parent, os.O_RDONLY)
+        try: os.fsync(d)
+        finally: os.close(d)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+def task_path(task):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', task): fail('invalid task ID')
+    return ROOT / 'outputs' / task
+
+@contextlib.contextmanager
+def lock(p):
+    p.mkdir(parents=True, exist_ok=True)
+    with open(p / '.lock', 'a+') as f:
+        until = time.monotonic() + 10
+        while True:
+            try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+            except BlockingIOError:
+                if time.monotonic() >= until: fail('task lock busy; read committed manifest and retry later')
+                time.sleep(.1)
+        f.seek(0); f.truncate(); f.write(f'pid={os.getpid()} acquired={time.time()}\n'); f.flush(); os.fsync(f.fileno())
+        try: yield
+        finally: fcntl.flock(f, fcntl.LOCK_UN)
+
+def validate_draft(d):
+    if type(d.get('revision')) is not int or d['revision'] < 1: fail('revision must be a positive integer')
+    if d.get('input_mode') not in ('topic', 'original'): fail('invalid input_mode')
+    for k in ('original_input','title','visual_style'):
+        if not isinstance(d.get(k), str) or not d[k].strip(): fail('missing ' + k)
+    shots = d.get('shots')
+    if not isinstance(shots, list) or not shots: fail('shots must be nonempty')
+    ids = set()
+    for s in shots:
+        if not isinstance(s, dict): fail('invalid shot')
+        for k in ('id','narration','prompt'):
+            if not isinstance(s.get(k), str) or not s[k].strip(): fail('missing shot ' + k)
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', s['id']) or s['id'] in ids: fail('invalid or duplicate shot ID')
+        ids.add(s['id'])
+    if d['input_mode'] == 'original' and ''.join(s['narration'] for s in shots) != d['original_input']:
+        fail('original narration must preserve exact original text and order')
+
+def probe(path):
+    result = subprocess.run(['ffprobe','-v','error','-show_format','-show_streams','-of','json',str(path)], capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)
+
+def duration(path):
+    n = float(probe(path)['format']['duration'])
+    if not math.isfinite(n) or n <= 0: fail('invalid duration: ' + str(path))
+    return n
+
+def fingerprint(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024*1024), b''): h.update(chunk)
+    return h.hexdigest()
+
+def ass_time(t):
+    cs = round(t*100); h, cs = divmod(cs, 360000); m, cs = divmod(cs, 6000); s, cs = divmod(cs, 100)
+    return f'{h}:{m:02}:{s:02}.{cs:02}'
+
+def run(cmd):
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    a = sub.add_parser('init'); a.add_argument('task'); a.add_argument('--draft', required=True)
+    a = sub.add_parser('confirm'); a.add_argument('task')
+    a = sub.add_parser('status'); a.add_argument('task')
+    a = sub.add_parser('prepare'); a.add_argument('task'); a.add_argument('--assets', required=True); a.add_argument('--accept-duration', action='store_true')
+    a = sub.add_parser('render'); a.add_argument('task'); a.add_argument('--font', required=True)
+    args = parser.parse_args(); p = task_path(args.task); manifest_path = p/'manifest.json'
+    if args.cmd == 'status':
+        print(json.dumps(read(manifest_path), ensure_ascii=False, indent=2)); return
+    with lock(p):
+        m = read(manifest_path) if manifest_path.exists() else {'task_id':args.task, 'state':'待确认', 'latest_success':None}
+        if args.cmd == 'init':
+            d = read(args.draft); validate_draft(d)
+            if (p/'draft.json').exists() and d['revision'] <= read(p/'draft.json')['revision']: fail('draft revision must increase')
+            atomic(p/'draft.json', d); m['state']='待确认'; m['draft_revision']=d['revision']; atomic(manifest_path,m)
+        elif args.cmd == 'confirm':
+            d=read(p/'draft.json'); validate_draft(d); target=p/'confirmed'/f"{d['revision']}.json"
+            if target.exists(): fail('confirmation revision already exists')
+            atomic(target,d); m.update(state='已确认', confirmed_revision=d['revision']); m.pop('prepared',None); atomic(manifest_path,m)
+        elif args.cmd == 'prepare':
+            if m.get('state') == '待确认' or not m.get('confirmed_revision'): fail('confirm current draft first')
+            d=read(p/'confirmed'/f"{m['confirmed_revision']}.json"); assets=read(args.assets); items=assets.get('shots',[])
+            if [x.get('id') for x in items] != [x['id'] for x in d['shots']]: fail('asset shot IDs or order do not match confirmation')
+            total=0.; rows=[]
+            for s, x in zip(d['shots'],items):
+                audio=Path(x['audio']).resolve(); dur=duration(audio); clips=[str(Path(c).resolve()) for c in x.get('clips',[])]
+                if not clips: fail('missing clips for ' + s['id'])
+                if sum(duration(c) for c in clips) + 0.001 < dur: fail('clips do not cover ' + s['id'])
+                cues=x.get('cues',[])
+                if ''.join(c.get('text','') for c in cues) != s['narration']: fail('cue text differs from confirmed narration: '+s['id'])
+                last=0.
+                for c in cues:
+                    start=float(c['start']); end=float(c['end'])
+                    if not (math.isfinite(start) and math.isfinite(end) and last <= start < end <= dur + .001): fail('invalid cue boundaries: '+s['id'])
+                    if len(c['text'].split('\n')) > 2 or any(len(line)>22 for line in c['text'].split('\n')): fail('cue too long; split before confirmation')
+                    last=end
+                rows.append({'id':s['id'],'audio':str(audio),'audio_sha256':fingerprint(audio),'clips':clips,'clip_sha256':[fingerprint(c) for c in clips], 'start':total,'duration':dur,'start_frame':round(total*FPS),'end_frame':round((total+dur)*FPS),'cues':cues})
+                total += dur
+            if not 30 <= total <= 60 and not args.accept_duration:
+                m.update(state='暂停', duration_seconds=total); atomic(manifest_path,m); print(f'暂停：配音总长 {total:.3f} 秒；确认继续后重新运行并加 --accept-duration。'); return
+            data={'confirmed_revision':m['confirmed_revision'],'duration':total,'duration_accepted':not 30 <= total <= 60,'shots':rows}
+            atomic(p/'prepared.json',data); m.update(state='素材已准备',prepared='prepared.json',duration_seconds=total); atomic(manifest_path,m)
+        elif args.cmd == 'render':
+            if m.get('state') == '待确认' or not m.get('prepared'): fail('prepare confirmed assets first')
+            data=read(p/m['prepared'])
+            if data['confirmed_revision'] != m['confirmed_revision']: fail('prepared confirmation mismatch')
+            for row in data['shots']:
+                for path, digest in [(row['audio'],row['audio_sha256'])]+list(zip(row['clips'],row['clip_sha256'])):
+                    if fingerprint(path) != digest: fail('asset changed; prepare again: '+path)
+            version=1
+            while (p/'versions'/str(version)).exists(): version+=1
+            out=p/'versions'/str(version); out.mkdir(parents=True)
+            font=args.font
+            if any(c in font for c in ',\n\r'): fail('invalid font')
+            header='[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n'
+            header+=f'Style: Default,{font},56,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,96,96,240,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
+            for row in data['shots']:
+                for c in row['cues']:
+                    text=c['text'].replace('\\','\\\\').replace('{','\\{').replace('}','\\}').replace('\n','\\N')
+                    header+=f"Dialogue: 0,{ass_time(row['start']+c['start'])},{ass_time(row['start']+c['end'])},Default,,0,0,0,,{text}\n"
+            (out/'subtitles.ass').write_text(header,encoding='utf-8')
+            # Normalize each video segment to fixed frame counts before concatenation.
+            pieces=[]; audio_inputs=[]
+            for row in data['shots']:
+                remaining=row['end_frame']-row['start_frame']; audio_inputs += ['-i',row['audio']]
+                for clip in row['clips']:
+                    frames=min(remaining, math.floor(duration(clip)*FPS+1e-6))
+                    if frames <= 0: continue
+                    piece=out/f'piece-{len(pieces):03}.mp4'
+                    run(['ffmpeg','-v','error','-y','-i',clip,'-vf','scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30','-frames:v',str(frames),'-an','-c:v','libx264','-preset','veryfast','-profile:v','high','-level:v','4.0','-pix_fmt','yuv420p','-maxrate','12M','-bufsize','24M',str(piece)])
+                    pieces.append(piece); remaining-=frames
+                    if remaining <= 0: break
+                if remaining: fail('quantized clips cannot cover shot '+row['id'])
+            listing=out/'concat.txt'; listing.write_text(''.join("file '"+str(x).replace("'", "'\\''")+"'\n" for x in pieces),encoding='utf-8')
+            joined=out/'joined.mp4'; run(['ffmpeg','-v','error','-y','-f','concat','-safe','0','-i',str(listing),'-c','copy',str(joined)])
+            # Filter paths are escaped for FFmpeg's filter parser.
+            subpath=str(out/'subtitles.ass').replace('\\','\\\\').replace(':','\\:').replace("'","\\'")
+            inputs=['-i',str(joined)]+audio_inputs
+            concat=''.join(f'[{i}:a:0]' for i in range(1,len(data['shots'])+1))+f"concat=n={len(data['shots'])}:v=0:a=1,loudnorm=I=-15:TP=-1:LRA=11,aresample=48000[a]"
+            temp=out/'final.tmp.mp4'
+            run(['ffmpeg','-v','error','-y']+inputs+['-filter_complex',concat,'-map','0:v:0','-map','[a]','-vf',f"ass='{subpath}'",'-c:v','libx264','-preset','veryfast','-profile:v','high','-level:v','4.0','-pix_fmt','yuv420p','-maxrate','12M','-bufsize','24M','-c:a','aac','-ar','48000','-ac','2','-b:a','128k','-movflags','+faststart',str(temp)])
+            info=probe(temp); video=next(s for s in info['streams'] if s['codec_type']=='video'); audio=next(s for s in info['streams'] if s['codec_type']=='audio')
+            if (video['codec_name'],video['width'],video['height'],video['pix_fmt'],video['r_frame_rate'],audio['codec_name'],audio['sample_rate'],audio['channels']) != ('h264',1080,1920,'yuv420p','30/1','aac','48000',2): fail('output format validation failed')
+            if abs(float(info['format']['duration'])-data['duration']) > 1/FPS+0.025: fail('output duration mismatch')
+            run(['ffmpeg','-v','error','-i',str(temp),'-f','null','-'])
+            os.replace(temp,out/'final.mp4'); m.update(state='完成',latest_success={'version':version,'path':str(out/'final.mp4'),'confirmed_revision':m['confirmed_revision']}); atomic(manifest_path,m)
+        print(json.dumps(m,ensure_ascii=False,indent=2))
+
+if __name__ == '__main__':
+    try: main()
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as e:
+        message = e.stderr.decode(errors='replace')[-1500:] if isinstance(e,subprocess.CalledProcessError) and isinstance(e.stderr,bytes) else str(e)
+        print('错误：'+message, file=sys.stderr); sys.exit(1)
