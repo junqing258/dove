@@ -1,4 +1,4 @@
-"""Volcengine Agent Plan TTS 2.0 HTTP transport and timestamp conversion."""
+"""火山 Agent Plan TTS 2.0 的 HTTP 传输与时间戳转换。"""
 
 import base64
 import binascii

@@ -1,9 +1,14 @@
-import json,subprocess,sys,tempfile,unittest
+import subprocess
+import sys
+import tempfile
+import unittest
 from pathlib import Path
+
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import minimax as mm
-from dove import atomic,lock,read
-from ledger import reserve,update
+from dove import atomic, lock, read
+from ledger import reserve, update
+
 
 class PipelineTests(unittest.TestCase):
     def test_long_shot_plan_and_media_trimming(self):

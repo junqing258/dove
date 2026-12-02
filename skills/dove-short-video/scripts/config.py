@@ -1,4 +1,4 @@
-"""Read MiniMax settings without executing dotenv or exposing credentials."""
+"""读取 MiniMax 配置：不执行 dotenv，也不泄露凭据。"""
 
 import os
 from pathlib import Path
@@ -7,9 +7,9 @@ ALLOWED_BASES = {"https://api.minimax.cn", "https://api.minimax.io"}
 DEFAULT_BASE = "https://api.minimax.cn"
 
 
-def load_config(root=Path.cwd(), environment=None):
+def load_config(root=None, environment=None):
     env = os.environ if environment is None else environment
-    path = Path(root) / ".env"
+    path = (Path.cwd() if root is None else Path(root)) / ".env"
     if path.exists():
         try:
             from dotenv import dotenv_values
@@ -31,10 +31,10 @@ def load_config(root=Path.cwd(), environment=None):
     return {"key": key, "base": base}
 
 
-def load_volcengine_config(root=Path.cwd(), environment=None):
-    """Agent Plan key comes from process environment or workspace .env."""
+def load_volcengine_config(root=None, environment=None):
+    """Agent Plan 密钥来自进程环境变量或工作区 .env 文件。"""
     env = os.environ if environment is None else environment
-    path = Path(root) / ".env"
+    path = (Path.cwd() if root is None else Path(root)) / ".env"
     if path.exists():
         try:
             from dotenv import dotenv_values

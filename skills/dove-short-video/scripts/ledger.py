@@ -1,16 +1,14 @@
-"""Crash-conservative reservations for MiniMax task and batch budgets.
+"""MiniMax 任务与批次预算的预留记录：崩溃时按保守策略处理。
 
-All monetary amounts are integer millionths of the configured currency. Callers
-must hold the task lock before using any mutating function in this module.
+所有金额均为整数，单位是配置币种的百万分之一。调用本模块任何会修改账本的
+函数前，调用方必须先持有任务锁。
 """
 
 import contextlib
 import fcntl
-import os
 import re
 import time
 import uuid
-from pathlib import Path
 
 from dove import atomic, read
 
@@ -72,7 +70,7 @@ def initialize(batch_dir, site, currency, batch_limit, rates):
 def reserve(
     task_dir, batch_dir, task_limit, kind, object_id, fingerprint, upper, revision
 ):
-    """Reserve before sending. A crash between writes leaves a blocking mismatch."""
+    """发送前先预留。若两次账本写入之间崩溃，会留下一处阻塞性的不一致。"""
     if (
         type(upper) is not int
         or upper <= 0
@@ -151,7 +149,7 @@ def reserve(
             "state": "reserved",
             "created_at": time.time(),
         }
-        # Batch first: an interruption can only retain an extra reservation.
+        # 先写批次账本：中途中断最多只会多保留一笔预留。
         batch["attempts"][aid] = attempt
         atomic(batch_path, batch)
         task["attempts"][aid] = attempt
@@ -194,7 +192,7 @@ def update(task_dir, batch_dir, aid, *, state, actual=None, remote_id=None):
             item["actual"] = actual
         if remote_id:
             item["remote_id"] = str(remote_id)
-        # Keep batch conservative until task side is safely persisted when settling.
+        # 结算时先持久化任务账本，批次账本保持保守值直到任务侧安全落盘。
         task["attempts"][aid] = item
         atomic(tp, task)
         batch["attempts"][aid] = item
@@ -202,7 +200,7 @@ def update(task_dir, batch_dir, aid, *, state, actual=None, remote_id=None):
 
 
 def reconcile(task_dir, batch_dir, task_limit):
-    """Conservatively repair interrupted two-ledger writes, never release funds."""
+    """保守修复两套账本间中断的写入，绝不释放资金。"""
     with batch_lock(batch_dir):
         bp, tp = batch_dir / "ledger.json", task_dir / "budget.json"
         batch = read(bp)
@@ -254,7 +252,7 @@ def reconcile(task_dir, batch_dir, task_limit):
             batch["attempts"][aid] = item
             changed.append(aid)
         if changed:
-            # A subsequent crash still leaves either the old or the conservative copy.
+            # 即使随后再次崩溃，也只会留下旧副本或保守副本中的一份。
             atomic(bp, batch)
             atomic(tp, task)
         return changed

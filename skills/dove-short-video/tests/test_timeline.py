@@ -1,7 +1,10 @@
-import sys,unittest
+import sys
+import unittest
 from pathlib import Path
+
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from timeline import AlignmentError,map_cues,plan_segments
+from timeline import AlignmentError, map_cues, plan_segments
+
 
 class TimelineTests(unittest.TestCase):
     def test_two_phrases_preserves_punctuation(self):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MiniMax requests behind task locks and conservative budget reservations."""
+"""在任务锁与保守预算预留的保护下发起 MiniMax 请求。"""
 
 import argparse
 import hashlib
@@ -16,10 +16,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from config import load_config, load_volcengine_config
 import volcengine
+from config import load_config, load_volcengine_config
 from dove import atomic, duration, fingerprint, lock, probe, read, task_path
-from ledger import BudgetError, initialize, reserve, update, reconcile
+from ledger import BudgetError, initialize, reconcile, reserve, update
 from timeline import AlignmentError, map_cues, plan_segments
 
 ROOT = Path.cwd()
@@ -34,7 +34,7 @@ class Stop(ValueError):
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, *_args, **_kwargs):
         return None
 
 
@@ -68,7 +68,7 @@ def request(config, method, route, body=None):
             "Content-Type": "application/json",
         },
     )
-    # Never print exception text: it can contain request details.
+    # 绝不打印异常文本：其中可能包含请求细节。
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=90) as r:
             return json.load(r)
@@ -162,6 +162,16 @@ def attempt_for(p, kind, object_id):
     return max(matches, key=lambda a: (a["created_at"], a["id"])) if matches else None
 
 
+def attempt_id_for(p, kind, object_id):
+    """返回已存在的尝试 ID；缺失时直接停止，避免后续按空值继续。"""
+    a = attempt_for(p, kind, object_id)
+    if not a:
+        raise Stop(
+            ("请先生成配音：" if kind == "tts" else "请先生成视频片段：") + object_id
+        )
+    return a["id"]
+
+
 def digest(payload):
     return hashlib.sha256(
         json.dumps(
@@ -174,6 +184,20 @@ def status(p, state, **kwargs):
     m = read(p / "manifest.json")
     m.update(state=state, **kwargs)
     atomic(p / "manifest.json", m)
+
+
+def cleanup_attempt(p, aid, current_step, fallback_state):
+    """尝试把失败请求标记为未知或暂停；清理失败不得掩盖原始异常。"""
+    try:
+        item = read(p / "budget.json")["attempts"][aid]
+        if item["state"] == "reserved":
+            update(p, BATCH, aid, state="unknown")
+            status(p, "结果未知", current_step=current_step)
+        elif fallback_state:
+            status(p, fallback_state, current_step=current_step)
+    except Exception:  # noqa: BLE001, S110
+        # 清理只是尽力而为，静默失败以保留最初的异常。
+        pass
 
 
 def tts(p, shot_id, cfg):
@@ -210,7 +234,7 @@ def tts(p, shot_id, cfg):
     old = attempt_for(p, "tts", shot_id)
     if old:
         raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复付费提交")
-    # UTF-8 bytes times two is a conservative ceiling for this Chinese-only draft.
+    # 本稿仅含中文，按 UTF-8 字节数乘二作为保守计费上界。
     if any(
         not (
             ord(c) < 128
@@ -282,17 +306,7 @@ def tts(p, shot_id, cfg):
             )
         )
     except Exception:
-        try:
-            item = read(p / "budget.json")["attempts"][aid]
-            if item["state"] == "reserved":
-                update(p, BATCH, aid, state="unknown")
-            status(
-                p,
-                "结果未知" if item["state"] == "reserved" else "暂停",
-                current_step=f"TTS {shot_id}",
-            )
-        except Exception:
-            pass
+        cleanup_attempt(p, aid, f"TTS {shot_id}", "暂停")
         raise
 
 
@@ -313,8 +327,8 @@ def volcengine_tts(p, shot, manifest, draft):
             or old["state"] not in ("settled", "completed_unsettled")
         ):
             raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复提交")
-    # Treat all UTF-8 bytes as billable characters and reserve the documented
-    # over-quota postpaid ceiling. Actual cash vs AFP remains unresolved.
+    # 把所有 UTF-8 字节都当作计费字符，并预留文档给出的
+    # 超额后付费上界。实际现金与 AFP 的对应关系仍未确定。
     ceiling = max(1, len(shot["narration"].encode("utf-8"))) * 300
     aid = reserve(
         p,
@@ -331,7 +345,7 @@ def volcengine_tts(p, shot, manifest, draft):
         audio, rows, usage, logid = volcengine.synthesize(cfg, body, aid)
         audio_path = p / "audio" / f"{aid}.mp3"
         binary_atomic(audio_path, audio)
-        # Preserve exact returned word timings in the format used by timeline.py.
+        # 按 timeline.py 使用的格式原样保存返回的词级时间戳。
         atomic(p / "audio" / f"{aid}.subtitle", rows)
         atomic(
             p / "audio" / f"{aid}.json",
@@ -363,13 +377,7 @@ def volcengine_tts(p, shot, manifest, draft):
             )
         )
     except Exception:
-        try:
-            item = read(p / "budget.json")["attempts"][aid]
-            if item["state"] == "reserved":
-                update(p, BATCH, aid, state="unknown")
-            status(p, "结果未知", current_step=f"火山配音 {shot['id']}")
-        except Exception:
-            pass
+        cleanup_attempt(p, aid, f"火山配音 {shot['id']}", "结果未知")
         raise
 
 
@@ -444,9 +452,9 @@ def build_plan(p):
     total = audio_total(p, d)
     shots = []
     for shot in d["shots"]:
-        a = attempt_for(p, "tts", shot["id"])
-        audio = p / "audio" / f"{a['id']}.mp3"
-        subtitle = p / "audio" / f"{a['id']}.subtitle"
+        aid = attempt_id_for(p, "tts", shot["id"])
+        audio = p / "audio" / f"{aid}.mp3"
+        subtitle = p / "audio" / f"{aid}.subtitle"
         if not subtitle.exists():
             raise Stop("缺少时间戳文件：" + shot["id"])
         try:
@@ -491,7 +499,7 @@ def build_plan(p):
 
 
 def make_assets(p):
-    m, d = confirmed(p)
+    m, _ = confirmed(p)
     plan = read(p / "video-plan.json")
     if plan["revision"] != m["confirmed_revision"]:
         raise Stop("视频计划与确认版本不符")
@@ -581,7 +589,7 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
         if approval.exists():
             hashes = {
                 s["id"]: fingerprint(
-                    p / "audio" / f"{attempt_for(p,'tts',s['id'])['id']}.mp3"
+                    p / "audio" / f"{attempt_id_for(p, 'tts', s['id'])}.mp3"
                 )
                 for s in d["shots"]
             }
@@ -612,7 +620,7 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
         if seconds != part["seconds"]:
             raise Stop("请求时长必须等于计划时长")
     else:
-        aid_audio = attempt_for(p, "tts", shot_id)["id"]
+        aid_audio = attempt_id_for(p, "tts", shot_id)
         required = duration(p / "audio" / f"{aid_audio}.mp3")
         if required > 15 or part_number != 1:
             raise Stop("需要先生成多片段计划")
@@ -669,13 +677,7 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
             )
         )
     except Exception:
-        try:
-            item = read(p / "budget.json")["attempts"][aid]
-            if item["state"] == "reserved":
-                update(p, BATCH, aid, state="unknown")
-                status(p, "结果未知", current_step=f"视频 {shot_id}")
-        except Exception:
-            pass
+        cleanup_attempt(p, aid, f"视频 {shot_id}", None)
         raise
 
 
@@ -711,7 +713,8 @@ def poll(p, aid, cfg):
     usage = (task.get("usage") or {}).get("output_seconds")
     if (
         not url
-        or type(usage) not in (int, float)
+        or not isinstance(usage, (int, float))
+        or isinstance(usage, bool)
         or not math.isfinite(usage)
         or usage <= 0
     ):
@@ -810,7 +813,7 @@ def main():
             total = audio_total(p, d)
             hashes = {
                 s["id"]: fingerprint(
-                    p / "audio" / f"{attempt_for(p,'tts',s['id'])['id']}.mp3"
+                    p / "audio" / f"{attempt_id_for(p, 'tts', s['id'])}.mp3"
                 )
                 for s in d["shots"]
             }

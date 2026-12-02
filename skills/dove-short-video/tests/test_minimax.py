@@ -1,9 +1,13 @@
-import sys, tempfile, unittest
+import sys
+import tempfile
+import unittest
 from pathlib import Path
 from unittest.mock import patch
+
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import minimax as mm
-from dove import atomic, read, lock
+from dove import atomic, lock, read
+
 
 class APITests(unittest.TestCase):
     def setUp(self):
@@ -49,13 +53,16 @@ class APITests(unittest.TestCase):
         with lock(self.p), patch.object(mm,'audio_total',return_value=30), patch.object(mm,'duration',return_value=4), patch.object(mm,'request',return_value={'task_id':'one'}):
             mm.video(self.p,'s1',4,self.cfg)
             old=mm.attempt_for(self.p,'video','s1-1')
+            if not old: self.fail('missing video attempt')
             mm.update(self.p,mm.BATCH,old['id'],state='settled',actual=1040000)
             with self.assertRaises(mm.Stop): mm.video(self.p,'s1',4,self.cfg,redo=True)
             manifest=read(self.p/'manifest.json'); manifest.update(confirmed_revision=2,latest_success={'path':'old.mp4'}); atomic(self.p/'manifest.json',manifest)
             atomic(self.p/'confirmed'/'2.json',{'revision':2,'visual_style':'风格','shots':[{'id':'s1','narration':'测试文字。','prompt':'水平的城市'}]})
             mm.video(self.p,'s1',4,self.cfg,redo=True)
             with self.assertRaises(mm.Stop): mm.video(self.p,'s1',4,self.cfg,redo=True)
-            self.assertEqual(mm.attempt_for(self.p,'video','s1-1')['revision'],2)
+            attempt=mm.attempt_for(self.p,'video','s1-1')
+            if not attempt: self.fail('missing redo attempt')
+            self.assertEqual(attempt['revision'],2)
 
     def test_video_resume_uses_id_and_never_reposts(self):
         resp={'base_resp':{'status_code':0},'data':{'audio':'abcd'},'extra_info':{'usage_characters':4}}
@@ -65,6 +72,7 @@ class APITests(unittest.TestCase):
             with self.assertRaises(mm.Stop): mm.video(self.p,'s1',4,self.cfg)
             self.assertEqual(req.call_count,1)
         attempt=mm.attempt_for(self.p,'video','s1-1')
+        if not attempt: self.fail('missing video attempt')
         with lock(self.p), patch.object(mm,'request',return_value={'task':{'status':'running'}}) as req:
             mm.poll(self.p,attempt['id'],self.cfg)
             self.assertEqual(req.call_args.args[1],'GET')
@@ -74,8 +82,9 @@ if __name__=='__main__': unittest.main()
 # Workers share a task directory and exercise real kernel locks without a network call.
 def _concurrent_tts(task, batch, queue):
     import time
-    from unittest.mock import patch
     from pathlib import Path
+    from unittest.mock import patch
+
     import minimax as m
     from dove import lock
     m.BATCH=Path(batch)

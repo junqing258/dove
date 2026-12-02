@@ -1,12 +1,18 @@
-import base64,json,sys,tempfile,unittest
+import base64
+import json
+import sys
+import tempfile
+import unittest
 from pathlib import Path
 from unittest.mock import patch
+
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-import volcengine as v
 import minimax as mm
+import volcengine as v
 from config import load_volcengine_config
-from dove import atomic,lock,read
+from dove import atomic, lock, read
 from timeline import map_cues
+
 
 def stream(*items): return [json.dumps(x,ensure_ascii=False).encode() for x in items]
 
@@ -40,7 +46,9 @@ class VolcengineTests(unittest.TestCase):
     def test_stream_converts_timestamps_and_requires_terminal(self):
         chunks=stream({'code':0,'data':base64.b64encode(b'abc').decode()}, {'code':0,'sentence':{'words':[{'word':'你','startTime':0.1,'endTime':0.4},{'word':'好','startTime':0.4,'endTime':0.8}]}}, {'code':20000000,'usage':{'text_words':2}})
         audio,rows,usage=v.parse_stream(chunks)
-        self.assertEqual(audio,b'abc'); self.assertEqual(usage['text_words'],2)
+        self.assertEqual(audio,b'abc')
+        if not usage: self.fail('missing usage')
+        self.assertEqual(usage['text_words'],2)
         self.assertEqual(map_cues('你好。',rows,1)[0]['end'],.8)
         with self.assertRaises(v.VolcengineError): v.parse_stream(chunks[:-1])
         with self.assertRaises(v.VolcengineError): v.parse_stream(stream({'code':500,'message':'x'}))

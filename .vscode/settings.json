@@ -1,5 +1,8 @@
 {
   "cSpell.words": [
     "VOLCENGINE"
+  ],
+  "python.analysis.extraPaths": [
+    "skills/dove-short-video/scripts"
   ]
 }

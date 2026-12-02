@@ -1,7 +1,6 @@
-"""Map verified MiniMax timestamps back to the original text and plan clips."""
+"""把已校验的 MiniMax 时间戳映射回原文，并规划字幕分条。"""
 
 import math
-import re
 import unicodedata
 
 
@@ -42,7 +41,7 @@ def map_cues(text, subtitles, audio_duration, max_chars=22):
     source = "".join(t[2] for t in tokens)
     if not source or source != significant(text):
         raise AlignmentError("时间戳文本与确认稿不一致，需人工校对")
-    # Split original at punctuation or at a token boundary, never guessing a time inside a word.
+    # 只在标点或词边界处切分原文，绝不在词内部猜测时间点。
     ends = []
     count = 0
     for _, _, norm in tokens:

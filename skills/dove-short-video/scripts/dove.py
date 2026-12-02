@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local, offline draft and media pipeline for dove-short-video."""
+"""dove-short-video 的本地离线草稿与媒体处理流水线。"""
 
 import argparse
 import contextlib
@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
@@ -16,6 +15,7 @@ import tempfile
 import time
 import unicodedata
 import wave
+from pathlib import Path
 
 ROOT = Path.cwd()
 FPS = 30
@@ -138,7 +138,7 @@ def duration(path):
 
 
 def decode_pcm(path):
-    """Decode audio to a consistent 48 kHz stereo sample stream."""
+    """把音频解码为统一的 48 kHz 立体声采样流。"""
     result = subprocess.run(
         [
             "ffmpeg",
@@ -156,8 +156,7 @@ def decode_pcm(path):
             "s16le",
             "-",
         ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         check=True,
     )
     if not result.stdout or len(result.stdout) % AUDIO_BYTES_PER_FRAME:
@@ -174,7 +173,7 @@ def write_pcm_wave(path, pcm):
 
 
 def create_narration(rows, output):
-    """Normalize concatenated PCM; reject sample loss rather than trimming."""
+    """归一化拼接后的 PCM；采样数不一致时直接报错，不做裁剪。"""
     source = output.parent / "narration-source.wav"
     parts = []
     for row in rows:
@@ -219,7 +218,7 @@ def fingerprint(path):
 
 
 def subtitle_display_text(text):
-    """Omit trailing punctuation in display only; preserve the source cue."""
+    """仅在显示时去掉末尾标点，源字幕文本保持不变。"""
     result = text.rstrip()
     while result and unicodedata.category(result[-1]).startswith("P"):
         result = result[:-1].rstrip()
@@ -396,7 +395,7 @@ def main():
                     )
                     header += f"Dialogue: 0,{ass_time(row['start']+c['start'])},{ass_time(row['start']+c['end'])},Default,,0,0,0,,{text}\n"
             (out / "subtitles.ass").write_text(header, encoding="utf-8")
-            # Normalize each video segment to fixed frame counts before concatenation.
+            # 拼接前把每个视频片段统一为固定帧数。
             narration = out / "narration-normalized.wav"
             sample_count = create_narration(data["shots"], narration)
             if abs(sample_count / AUDIO_RATE - data["duration"]) > 1 / AUDIO_RATE:
@@ -470,7 +469,7 @@ def main():
                     str(joined),
                 ]
             )
-            # Filter paths are escaped for FFmpeg's filter parser.
+            # 路径按 FFmpeg 滤镜解析器的规则转义。
             subpath = (
                 str(out / "subtitles.ass")
                 .replace("\\", "\\\\")
