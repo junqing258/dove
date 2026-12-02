@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from dove import lock, read
-from ledger import BudgetError, initialize, reserve, update
+from ledger import BudgetError, initialize, reserve, update, reconcile
 
 class LedgerTests(unittest.TestCase):
     def setUp(self):
@@ -12,6 +12,20 @@ class LedgerTests(unittest.TestCase):
         self.batch=self.root/'batch'; self.task=self.root/'task'
         initialize(self.batch,'https://api.minimax.cn','CNY',100,{'video_second':1})
     def tearDown(self): self.tmp.cleanup()
+    def test_reconcile_crash_keeps_reservation_and_id(self):
+        from dove import atomic
+        with lock(self.task):
+            aid=reserve(self.task,self.batch,50,'video','s1','hash',30,1)
+            batch=read(self.batch/'ledger.json')
+            batch['attempts'][aid]['state']='submitted'
+            batch['attempts'][aid]['remote_id']='remote123'
+            atomic(self.batch/'ledger.json',batch)
+            self.assertEqual(reconcile(self.task,self.batch,50),[aid])
+            a=read(self.task/'budget.json')['attempts'][aid]
+            self.assertEqual((a['state'],a['remote_id'],a['reserved']),('unknown','remote123',30))
+            self.assertEqual(a,read(self.batch/'ledger.json')['attempts'][aid])
+            with self.assertRaises(BudgetError): reserve(self.task,self.batch,50,'tts','s2','hash',1,1)
+
     def test_reserve_unknown_blocks_duplicate_and_keeps_budget(self):
         with lock(self.task):
             a=reserve(self.task,self.batch,50,'video','s01','hash',40,1)

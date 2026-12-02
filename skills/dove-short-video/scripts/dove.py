@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 ROOT = Path.cwd()
 FPS = 30
@@ -88,6 +89,13 @@ def fingerprint(path):
         for chunk in iter(lambda: f.read(1024*1024), b''): h.update(chunk)
     return h.hexdigest()
 
+def subtitle_display_text(text):
+    """Omit trailing punctuation in display only; preserve the source cue."""
+    result = text.rstrip()
+    while result and unicodedata.category(result[-1]).startswith('P'):
+        result = result[:-1].rstrip()
+    return result
+
 def ass_time(t):
     cs = round(t*100); h, cs = divmod(cs, 360000); m, cs = divmod(cs, 6000); s, cs = divmod(cs, 100)
     return f'{h}:{m:02}:{s:02}.{cs:02}'
@@ -124,7 +132,7 @@ def main():
             for s, x in zip(d['shots'],items):
                 audio=Path(x['audio']).resolve(); dur=duration(audio); clips=[str(Path(c).resolve()) for c in x.get('clips',[])]
                 if not clips: fail('missing clips for ' + s['id'])
-                if sum(duration(c) for c in clips) + 0.001 < dur: fail('clips do not cover ' + s['id'])
+                if sum(duration(c) for c in clips) + 1/FPS + 0.001 < dur: fail('clips do not cover ' + s['id'])
                 cues=x.get('cues',[])
                 if ''.join(c.get('text','') for c in cues) != s['narration']: fail('cue text differs from confirmed narration: '+s['id'])
                 last=0.
@@ -155,7 +163,7 @@ def main():
             header+=f'Style: Default,{font},56,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,96,96,240,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
             for row in data['shots']:
                 for c in row['cues']:
-                    text=c['text'].replace('\\','\\\\').replace('{','\\{').replace('}','\\}').replace('\n','\\N')
+                    text=subtitle_display_text(c['text']).replace('\\','\\\\').replace('{','\\{').replace('}','\\}').replace('\n','\\N')
                     header+=f"Dialogue: 0,{ass_time(row['start']+c['start'])},{ass_time(row['start']+c['end'])},Default,,0,0,0,,{text}\n"
             (out/'subtitles.ass').write_text(header,encoding='utf-8')
             # Normalize each video segment to fixed frame counts before concatenation.
@@ -163,7 +171,7 @@ def main():
             for row in data['shots']:
                 remaining=row['end_frame']-row['start_frame']; audio_inputs += ['-i',row['audio']]
                 for clip in row['clips']:
-                    frames=min(remaining, math.floor(duration(clip)*FPS+1e-6))
+                    frames=min(remaining, round(duration(clip)*FPS))
                     if frames <= 0: continue
                     piece=out/f'piece-{len(pieces):03}.mp4'
                     run(['ffmpeg','-v','error','-y','-i',clip,'-vf','scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30','-frames:v',str(frames),'-an','-c:v','libx264','-preset','veryfast','-profile:v','high','-level:v','4.0','-pix_fmt','yuv420p','-maxrate','12M','-bufsize','24M',str(piece)])
@@ -175,13 +183,18 @@ def main():
             # Filter paths are escaped for FFmpeg's filter parser.
             subpath=str(out/'subtitles.ass').replace('\\','\\\\').replace(':','\\:').replace("'","\\'")
             inputs=['-i',str(joined)]+audio_inputs
-            concat=''.join(f'[{i}:a:0]' for i in range(1,len(data['shots'])+1))+f"concat=n={len(data['shots'])}:v=0:a=1,loudnorm=I=-15:TP=-1:LRA=11,aresample=48000[a]"
+            concat=''.join(f'[{i}:a:0]' for i in range(1,len(data['shots'])+1))+f"concat=n={len(data['shots'])}:v=0:a=1,loudnorm=I=-14:TP=-1:LRA=11,aresample=48000[a]"
             temp=out/'final.tmp.mp4'
             run(['ffmpeg','-v','error','-y']+inputs+['-filter_complex',concat,'-map','0:v:0','-map','[a]','-vf',f"ass='{subpath}'",'-c:v','libx264','-preset','veryfast','-profile:v','high','-level:v','4.0','-pix_fmt','yuv420p','-maxrate','12M','-bufsize','24M','-c:a','aac','-ar','48000','-ac','2','-b:a','128k','-movflags','+faststart',str(temp)])
             info=probe(temp); video=next(s for s in info['streams'] if s['codec_type']=='video'); audio=next(s for s in info['streams'] if s['codec_type']=='audio')
             if (video['codec_name'],video['width'],video['height'],video['pix_fmt'],video['r_frame_rate'],audio['codec_name'],audio['sample_rate'],audio['channels']) != ('h264',1080,1920,'yuv420p','30/1','aac','48000',2): fail('output format validation failed')
             if abs(float(info['format']['duration'])-data['duration']) > 1/FPS+0.025: fail('output duration mismatch')
             run(['ffmpeg','-v','error','-i',str(temp),'-f','null','-'])
+            meter=subprocess.run(['ffmpeg','-hide_banner','-nostats','-i',str(temp),'-filter_complex','ebur128=peak=true','-f','null','-'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,check=True,text=True).stderr
+            summary=meter.rsplit('Summary:',1)[-1]
+            loud=re.search(r'Integrated loudness:\s*I:\s*([-+\d.]+) LUFS',summary)
+            peak=re.search(r'True peak:\s*Peak:\s*([-+\d.]+) dBFS',summary)
+            if not loud or not peak or not (-16 <= float(loud.group(1)) <= -14) or float(peak.group(1)) > -1: fail('output loudness or true peak validation failed')
             os.replace(temp,out/'final.mp4'); m.update(state='完成',latest_success={'version':version,'path':str(out/'final.mp4'),'confirmed_revision':m['confirmed_revision']}); atomic(manifest_path,m)
         print(json.dumps(m,ensure_ascii=False,indent=2))
 

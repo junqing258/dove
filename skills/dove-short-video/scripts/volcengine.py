@@ -1,0 +1,66 @@
+"""Volcengine Agent Plan TTS 2.0 HTTP transport and timestamp conversion."""
+import base64
+import binascii
+import json
+import math
+import re
+import urllib.error
+import urllib.request
+
+URL = 'https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional'
+RESOURCE = 'seed-tts-2.0'
+DEFAULT_SPEAKER = 'zh_female_vv_uranus_bigtts'
+MAX_OUTPUT = 200 * 1024 * 1024
+
+class VolcengineError(ValueError): pass
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl): return None
+
+def payload(text, speaker=DEFAULT_SPEAKER):
+    if not isinstance(text,str) or not text.strip(): raise VolcengineError('配音文本为空')
+    if not isinstance(speaker,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}',speaker): raise VolcengineError('音色 ID 无效')
+    return {'req_params':{'text':text,'speaker':speaker,'audio_params':{'format':'mp3','sample_rate':24000,'enable_subtitle':True}}}
+
+def parse_stream(lines):
+    audio=bytearray(); rows=[]; complete=False; usage=None
+    for line in lines:
+        if len(line)>MAX_OUTPUT: raise VolcengineError('语音响应过大')
+        if not line.strip(): continue
+        if complete: raise VolcengineError('终态后仍有响应')
+        try: item=json.loads(line)
+        except (ValueError,UnicodeDecodeError): raise VolcengineError('语音响应格式无效') from None
+        if not isinstance(item,dict): raise VolcengineError('语音响应格式无效')
+        code=item.get('code')
+        if code==20000000:
+            complete=True; usage=item.get('usage'); continue
+        if code!=0: raise VolcengineError('语音服务返回错误，结果须核对')
+        if item.get('data'):
+            try: audio.extend(base64.b64decode(item['data'],validate=True))
+            except (binascii.Error,TypeError,ValueError): raise VolcengineError('音频数据格式无效') from None
+            if len(audio)>MAX_OUTPUT: raise VolcengineError('语音响应过大')
+        sentence=item.get('sentence')
+        if sentence:
+            words=[]
+            for word in sentence.get('words',[]):
+                try:
+                    begin=float(word['startTime']); end=float(word['endTime']); text=word['word']
+                    if not isinstance(text,str) or not math.isfinite(begin) or not math.isfinite(end) or not 0<=begin<=end: raise ValueError
+                except (TypeError,KeyError,ValueError): raise VolcengineError('时间戳格式无效') from None
+                if end>begin: words.append({'word':text,'time_begin':begin*1000,'time_end':end*1000})
+            if words: rows.append({'timestamped_words':words})
+    if not complete or not audio: raise VolcengineError('语音结果不完整，保留预留并停止重试')
+    return bytes(audio),rows,usage
+
+def synthesize(config, body, request_id):
+    req=urllib.request.Request(URL,method='POST',data=json.dumps(body,ensure_ascii=False).encode('utf-8'),headers={
+        'X-Api-Key':config['key'], 'X-Api-Resource-Id':RESOURCE,
+        'X-Api-Request-Id':request_id,'X-Control-Require-Usage-Tokens-Return':'*',
+        'Content-Type':'application/json'})
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(req,timeout=90) as response:
+            logid=response.headers.get('X-Tt-Logid')
+            audio,rows,usage=parse_stream(response)
+            return audio,rows,usage,logid
+    except (urllib.error.URLError,TimeoutError,OSError):
+        raise VolcengineError('语音请求失败或结果未知；保留预留并停止重试') from None

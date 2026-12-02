@@ -80,6 +80,13 @@ def reserve(task_dir, batch_dir, task_limit, kind, object_id, fingerprint, upper
                 raise BudgetError('task and batch ledgers differ; reconcile before submitting')
             if attempt['state'] in ('reserved', 'unknown'):
                 raise BudgetError('unresolved paid attempt blocks new submission')
+        counts = {}
+        for existing in task['attempts'].values():
+            key=(existing['kind'],existing['object_id'])
+            counts[key]=counts.get(key,0)+1
+        redo_count=sum(max(0,n-1) for n in counts.values())
+        if counts.get((kind,object_id),0) and redo_count >= 2:
+            raise BudgetError('task redo limit exceeded')
         if _total(task['attempts']) + upper > task_limit or _total(batch['attempts']) + upper > batch['limit']:
             raise BudgetError('budget exceeded')
         aid = uuid.uuid4().hex
@@ -95,7 +102,7 @@ def reserve(task_dir, batch_dir, task_limit, kind, object_id, fingerprint, upper
 
 
 def update(task_dir, batch_dir, aid, *, state, actual=None, remote_id=None):
-    if state not in ('unknown', 'submitted', 'settled'):
+    if state not in ('unknown', 'submitted', 'completed_unsettled', 'settled'):
         raise BudgetError('invalid state')
     if actual is not None and (type(actual) is not int or actual < 0 or state != 'settled'):
         raise BudgetError('invalid settled cost')
@@ -105,7 +112,7 @@ def update(task_dir, batch_dir, aid, *, state, actual=None, remote_id=None):
         left, right = task['attempts'].get(aid), batch['attempts'].get(aid)
         if left is None or left != right:
             raise BudgetError('task and batch ledgers differ; reconcile before updating')
-        allowed = {'reserved': {'unknown', 'submitted', 'settled'}, 'unknown': {'submitted', 'settled'}, 'submitted': {'unknown', 'settled'}, 'settled': set()}
+        allowed = {'reserved': {'unknown', 'submitted', 'completed_unsettled', 'settled'}, 'unknown': {'submitted', 'completed_unsettled', 'settled'}, 'submitted': {'unknown', 'completed_unsettled', 'settled'}, 'completed_unsettled': {'settled'}, 'settled': set()}
         if state not in allowed[left['state']]:
             raise BudgetError('invalid state transition')
         if state == 'submitted' and not remote_id:
@@ -122,3 +129,34 @@ def update(task_dir, batch_dir, aid, *, state, actual=None, remote_id=None):
         atomic(tp, task)
         batch['attempts'][aid] = item
         atomic(bp, batch)
+
+
+def reconcile(task_dir, batch_dir, task_limit):
+    """Conservatively repair interrupted two-ledger writes, never release funds."""
+    with batch_lock(batch_dir):
+        bp, tp = batch_dir / 'ledger.json', task_dir / 'budget.json'
+        batch = read(bp)
+        task = read(tp) if tp.exists() else {'batch': str(batch_dir.resolve()), 'limit': task_limit, 'attempts': {}}
+        if task['batch'] != str(batch_dir.resolve()) or task['limit'] != task_limit:
+            raise BudgetError('task batch and limit are immutable')
+        ids = set(task['attempts']) | {k for k,v in batch['attempts'].items() if v['task_id']==task_dir.name}
+        changed=[]
+        for aid in ids:
+            left, right = task['attempts'].get(aid),batch['attempts'].get(aid)
+            if left == right: continue
+            item = dict(left or right)
+            if left and right:
+                for field in ('id','task_id','kind','object_id','fingerprint','revision','reserved','created_at'):
+                    if left.get(field)!=right.get(field): raise BudgetError('conflicting attempt identity; manual investigation required')
+                ids_remote={v['remote_id'] for v in (left,right) if v.get('remote_id')}
+                if len(ids_remote)>1: raise BudgetError('conflicting remote IDs')
+                if ids_remote: item['remote_id']=ids_remote.pop()
+            item.pop('actual',None)
+            item['state']='unknown'
+            task['attempts'][aid]=item
+            batch['attempts'][aid]=item
+            changed.append(aid)
+        if changed:
+            # A subsequent crash still leaves either the old or the conservative copy.
+            atomic(bp,batch); atomic(tp,task)
+        return changed

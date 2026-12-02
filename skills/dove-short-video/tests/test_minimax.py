@@ -1,0 +1,102 @@
+import sys, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+import minimax as mm
+from dove import atomic, read, lock
+
+class APITests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.root=Path(self.tmp.name)
+        self.old_batch=mm.BATCH; mm.BATCH=self.root/'batch'; self.p=self.root/'task'; self.p.mkdir()
+        self.cfg={'base':'https://api.minimax.cn','key':'do-not-log'}
+        atomic(self.p/'manifest.json',{'state':'已确认','confirmed_revision':1})
+        atomic(self.p/'confirmed'/'1.json',{'revision':1,'visual_style':'风格','shots':[{'id':'s1','narration':'测试文字。','prompt':'移动'}]})
+        mm.setup(self.cfg)
+    def tearDown(self): mm.BATCH=self.old_batch; self.tmp.cleanup()
+    def test_unknown_tts_never_resubmits(self):
+        with lock(self.p), patch.object(mm,'request',side_effect=mm.Stop('timeout')) as call:
+            with self.assertRaises(mm.Stop): mm.tts(self.p,'s1',self.cfg)
+            with self.assertRaises(mm.Stop): mm.tts(self.p,'s1',self.cfg)
+            self.assertEqual(call.call_count,1)
+        a=next(iter(read(self.p/'budget.json')['attempts'].values()))
+        self.assertEqual(a['state'],'unknown'); self.assertGreater(a['reserved'],0)
+    def test_tts_saves_and_settles_and_rejects_duplicate(self):
+        resp={'base_resp':{'status_code':0},'data':{'audio':'abcd'},'extra_info':{'usage_characters':4},'trace_id':'trace'}
+        with lock(self.p), patch.object(mm,'request',return_value=resp) as call, patch.object(mm,'duration',return_value=3):
+            mm.tts(self.p,'s1',self.cfg)
+            with self.assertRaises(mm.Stop): mm.tts(self.p,'s1',self.cfg)
+            self.assertEqual(call.call_count,1)
+        a=next(iter(read(self.p/'budget.json')['attempts'].values()))
+        self.assertEqual(a['state'],'settled'); self.assertEqual(a['actual'],800)
+        self.assertEqual((self.p/'audio'/f"{a['id']}.mp3").read_bytes(),b'\xab\xcd')
+    def test_duration_gate_occurs_before_video_submission(self):
+        with lock(self.p), patch.object(mm,'audio_total',return_value=25), patch.object(mm,'request') as request:
+            with self.assertRaises(mm.Stop): mm.video(self.p,'s1',4,self.cfg)
+            request.assert_not_called()
+    def test_expired_video_marks_unknown_without_request(self):
+        with lock(self.p):
+            aid=mm.reserve(self.p,mm.BATCH,mm.TASK_LIMIT,'video','s1-1','fp',1040000,1)
+            mm.update(self.p,mm.BATCH,aid,state='submitted',remote_id='123')
+            with patch.object(mm.time,'time',return_value=10**12), patch.object(mm,'request') as request:
+                with self.assertRaises(mm.Stop): mm.poll(self.p,aid,self.cfg)
+                request.assert_not_called()
+            self.assertEqual(read(self.p/'budget.json')['attempts'][aid]['state'],'unknown')
+
+    def test_redo_needs_new_confirmation_and_never_duplicates(self):
+        resp={'base_resp':{'status_code':0},'data':{'audio':'abcd'},'extra_info':{'usage_characters':4}}
+        with lock(self.p), patch.object(mm,'request',return_value=resp), patch.object(mm,'duration',return_value=4): mm.tts(self.p,'s1',self.cfg)
+        with lock(self.p), patch.object(mm,'audio_total',return_value=30), patch.object(mm,'duration',return_value=4), patch.object(mm,'request',return_value={'task_id':'one'}):
+            mm.video(self.p,'s1',4,self.cfg)
+            old=mm.attempt_for(self.p,'video','s1-1')
+            mm.update(self.p,mm.BATCH,old['id'],state='settled',actual=1040000)
+            with self.assertRaises(mm.Stop): mm.video(self.p,'s1',4,self.cfg,redo=True)
+            manifest=read(self.p/'manifest.json'); manifest.update(confirmed_revision=2,latest_success={'path':'old.mp4'}); atomic(self.p/'manifest.json',manifest)
+            atomic(self.p/'confirmed'/'2.json',{'revision':2,'visual_style':'风格','shots':[{'id':'s1','narration':'测试文字。','prompt':'水平的城市'}]})
+            mm.video(self.p,'s1',4,self.cfg,redo=True)
+            with self.assertRaises(mm.Stop): mm.video(self.p,'s1',4,self.cfg,redo=True)
+            self.assertEqual(mm.attempt_for(self.p,'video','s1-1')['revision'],2)
+
+    def test_video_resume_uses_id_and_never_reposts(self):
+        resp={'base_resp':{'status_code':0},'data':{'audio':'abcd'},'extra_info':{'usage_characters':4}}
+        with lock(self.p), patch.object(mm,'request',return_value=resp), patch.object(mm,'duration',return_value=4): mm.tts(self.p,'s1',self.cfg)
+        with lock(self.p), patch.object(mm,'audio_total',return_value=30), patch.object(mm,'duration',return_value=4), patch.object(mm,'request',return_value={'task_id':'123'}) as req:
+            mm.video(self.p,'s1',4,self.cfg)
+            with self.assertRaises(mm.Stop): mm.video(self.p,'s1',4,self.cfg)
+            self.assertEqual(req.call_count,1)
+        attempt=mm.attempt_for(self.p,'video','s1-1')
+        with lock(self.p), patch.object(mm,'request',return_value={'task':{'status':'running'}}) as req:
+            mm.poll(self.p,attempt['id'],self.cfg)
+            self.assertEqual(req.call_args.args[1],'GET')
+
+if __name__=='__main__': unittest.main()
+
+# Workers share a task directory and exercise real kernel locks without a network call.
+def _concurrent_tts(task, batch, queue):
+    import time
+    from unittest.mock import patch
+    from pathlib import Path
+    import minimax as m
+    from dove import lock
+    m.BATCH=Path(batch)
+    def fake(*args,**kwargs):
+        queue.put('sent'); time.sleep(.2)
+        return {'base_resp':{'status_code':0},'data':{'audio':'abcd'},'extra_info':{'usage_characters':4}}
+    with lock(Path(task)), patch.object(m,'request',side_effect=fake), patch.object(m,'duration',return_value=1):
+        try: m.tts(Path(task),'s1',{'base':'https://api.minimax.cn','key':'test'})
+        except m.Stop: queue.put('blocked')
+
+class ConcurrencyTests(unittest.TestCase):
+    def test_two_sessions_submit_only_once(self):
+        import multiprocessing
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); p=root/'task'; p.mkdir(); batch=root/'batch'
+            mm.initialize(batch,'https://api.minimax.cn','CNY',mm.BATCH_LIMIT,mm.RATES)
+            atomic(p/'manifest.json',{'state':'已确认','confirmed_revision':1})
+            atomic(p/'confirmed'/'1.json',{'shots':[{'id':'s1','narration':'测试。','prompt':'画面'}]})
+            ctx=multiprocessing.get_context('fork'); q=ctx.Queue()
+            workers=[ctx.Process(target=_concurrent_tts,args=(str(p),str(batch),q)) for _ in range(2)]
+            for w in workers: w.start()
+            for w in workers: w.join(10); self.assertEqual(w.exitcode,0)
+            self.assertEqual(sorted([q.get(timeout=2),q.get(timeout=2)]),['blocked','sent'])
+            self.assertEqual(len(read(p/'budget.json')['attempts']),1)
