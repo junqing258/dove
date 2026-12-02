@@ -26,6 +26,19 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(a,read(self.batch/'ledger.json')['attempts'][aid])
             with self.assertRaises(BudgetError): reserve(self.task,self.batch,50,'tts','s2','hash',1,1)
 
+    def test_revoice_exception_applies_only_once_per_shot_and_revision(self):
+        from dove import atomic
+        with lock(self.task):
+            for n in range(3):
+                aid=reserve(self.task,self.batch,100,'tts',f's{n}','fp',1,1)
+                update(self.task,self.batch,aid,state='settled',actual=1)
+            x=reserve(self.task,self.batch,100,'tts','s0','fp2',1,2); update(self.task,self.batch,x,state='settled',actual=1)
+            x=reserve(self.task,self.batch,100,'tts','s1','fp2',1,2); update(self.task,self.batch,x,state='settled',actual=1)
+            with self.assertRaises(BudgetError): reserve(self.task,self.batch,100,'tts','s2','fp2',1,2)
+            atomic(self.task/'revoice-authorization.json',{'revision':2,'shot_ids':['s2']})
+            x=reserve(self.task,self.batch,100,'tts','s2','fp2',1,2); update(self.task,self.batch,x,state='completed_unsettled')
+            with self.assertRaises(BudgetError): reserve(self.task,self.batch,100,'tts','s2','fp3',1,2)
+
     def test_reserve_unknown_blocks_duplicate_and_keeps_budget(self):
         with lock(self.task):
             a=reserve(self.task,self.batch,50,'video','s01','hash',40,1)

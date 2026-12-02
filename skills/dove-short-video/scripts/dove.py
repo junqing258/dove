@@ -183,7 +183,7 @@ def main():
             # Filter paths are escaped for FFmpeg's filter parser.
             subpath=str(out/'subtitles.ass').replace('\\','\\\\').replace(':','\\:').replace("'","\\'")
             inputs=['-i',str(joined)]+audio_inputs
-            concat=''.join(f'[{i}:a:0]' for i in range(1,len(data['shots'])+1))+f"concat=n={len(data['shots'])}:v=0:a=1,loudnorm=I=-14:TP=-1:LRA=11,aresample=48000[a]"
+            concat=''.join(f'[{i}:a:0]' for i in range(1,len(data['shots'])+1))+f"concat=n={len(data['shots'])}:v=0:a=1,loudnorm=I=-14:TP=-1:LRA=11,aresample=48000,atrim=duration={data['duration']:.9f}[a]"
             temp=out/'final.tmp.mp4'
             run(['ffmpeg','-v','error','-y']+inputs+['-filter_complex',concat,'-map','0:v:0','-map','[a]','-vf',f"ass='{subpath}'",'-c:v','libx264','-preset','veryfast','-profile:v','high','-level:v','4.0','-pix_fmt','yuv420p','-maxrate','12M','-bufsize','24M','-c:a','aac','-ar','48000','-ac','2','-b:a','128k','-movflags','+faststart',str(temp)])
             info=probe(temp); video=next(s for s in info['streams'] if s['codec_type']=='video'); audio=next(s for s in info['streams'] if s['codec_type']=='audio')

@@ -40,7 +40,7 @@ def load_volcengine_config(root=Path.cwd(), environment=None):
         values = dotenv_values(path, interpolate=False)
     else:
         values = {}
-    key = env.get('VOLCENGINE_AGENT_PLAN_API_KEY') if 'VOLCENGINE_AGENT_PLAN_API_KEY' in env else values.get('VOLCENGINE_AGENT_PLAN_API_KEY')
+    key = env.get('VOLCENGINE_API_KEY') if 'VOLCENGINE_API_KEY' in env else values.get('VOLCENGINE_API_KEY')
     if not key:
-        raise ValueError('VOLCENGINE_AGENT_PLAN_API_KEY is missing')
+        raise ValueError('VOLCENGINE_API_KEY is missing')
     return {'key': key}

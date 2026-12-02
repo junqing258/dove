@@ -11,12 +11,32 @@ from timeline import map_cues
 def stream(*items): return [json.dumps(x,ensure_ascii=False).encode() for x in items]
 
 class VolcengineTests(unittest.TestCase):
+    def test_default_voice_and_existing_snapshot(self):
+        self.assertEqual(v.payload('你好')['req_params']['speaker'], 'zh_male_sophie_uranus_bigtts')
+        self.assertEqual(v.choose_speaker({'voice_gender':'male'}), 'zh_male_shaonianzixin_uranus_bigtts')
+        self.assertEqual(v.choose_speaker({'voice_gender':'female','voice':'custom'}), 'custom')
+        self.assertEqual(v.choose_speaker({'voice_gender':'male'}, {'voice':'frozen'}), 'frozen')
+        with self.assertRaises(v.VolcengineError): v.choose_speaker({'voice_gender':'invalid'})
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            atomic(p/'manifest.json',{'state':'已确认','confirmed_revision':1})
+            atomic(p/'confirmed'/'1.json',{'settings':{'tts_provider':'volcengine'}})
+            cfg={'base':'https://api.minimax.cn'}
+            with patch.object(v,'DEFAULT_SPEAKER','old-voice'):
+                mm.ensure_settings(p,cfg)
+            mm.ensure_settings(p,cfg)
+            self.assertEqual(read(p/'confirmed'/'1.settings.json')['voice'],'old-voice')
+
+    def test_request_uses_tts2_subtitles(self):
+        params=v.payload("你好。")
+        self.assertTrue(params["req_params"]["audio_params"]["enable_subtitle"])
+        self.assertNotIn("enable_timestamp",params["req_params"]["audio_params"])
     def test_config_dotenv_and_override(self):
         with tempfile.TemporaryDirectory() as t:
-            Path(t,'.env').write_text('VOLCENGINE_AGENT_PLAN_API_KEY="first"\n')
+            Path(t,'.env').write_text('VOLCENGINE_API_KEY="first"\n')
             self.assertEqual(load_volcengine_config(t,{})['key'],'first')
-            self.assertEqual(load_volcengine_config(t,{'VOLCENGINE_AGENT_PLAN_API_KEY':'second'})['key'],'second')
-            with self.assertRaises(ValueError): load_volcengine_config(t,{'VOLCENGINE_AGENT_PLAN_API_KEY':''})
+            self.assertEqual(load_volcengine_config(t,{'VOLCENGINE_API_KEY':'second'})['key'],'second')
+            with self.assertRaises(ValueError): load_volcengine_config(t,{'VOLCENGINE_API_KEY':''})
     def test_stream_converts_timestamps_and_requires_terminal(self):
         chunks=stream({'code':0,'data':base64.b64encode(b'abc').decode()}, {'code':0,'sentence':{'words':[{'word':'你','startTime':0.1,'endTime':0.4},{'word':'好','startTime':0.4,'endTime':0.8}]}}, {'code':20000000,'usage':{'text_words':2}})
         audio,rows,usage=v.parse_stream(chunks)

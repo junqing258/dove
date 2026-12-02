@@ -9,7 +9,8 @@ import urllib.request
 
 URL = 'https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional'
 RESOURCE = 'seed-tts-2.0'
-DEFAULT_SPEAKER = 'zh_female_vv_uranus_bigtts'
+DEFAULT_SPEAKER = 'zh_male_sophie_uranus_bigtts'
+DEFAULT_MALE_SPEAKER = 'zh_male_shaonianzixin_uranus_bigtts'
 MAX_OUTPUT = 200 * 1024 * 1024
 
 class VolcengineError(ValueError): pass
@@ -17,7 +18,19 @@ class VolcengineError(ValueError): pass
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl): return None
 
-def payload(text, speaker=DEFAULT_SPEAKER):
+def choose_speaker(settings, frozen=None):
+    gender=settings.get('voice_gender', 'female')
+    if gender not in ('male', 'female'):
+        raise VolcengineError('voice_gender 必须是 male 或 female')
+    if 'voice' in settings:
+        return settings['voice']
+    if frozen and frozen.get('voice'):
+        return frozen['voice']
+    return DEFAULT_MALE_SPEAKER if gender == 'male' else DEFAULT_SPEAKER
+
+
+def payload(text, speaker=None):
+    if speaker is None: speaker=DEFAULT_SPEAKER
     if not isinstance(text,str) or not text.strip(): raise VolcengineError('配音文本为空')
     if not isinstance(speaker,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}',speaker): raise VolcengineError('音色 ID 无效')
     return {'req_params':{'text':text,'speaker':speaker,'audio_params':{'format':'mp3','sample_rate':24000,'enable_subtitle':True}}}

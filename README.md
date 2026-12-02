@@ -1,6 +1,6 @@
 # Dove
 
-中文动态画面解说短视频的本地制作工作区，以 `dove-short-video` Skill 为核心：根据主题或原文生成分镜草稿，用户确认后用 MiniMax TTS 生成配音、用视频模型逐镜生成动态画面，最后由本地 FFmpeg 合成 9:16 竖屏 MP4 并烧录中文字幕。
+中文动态画面解说短视频的本地制作工作区，以 `dove-short-video` Skill 为核心：根据主题或原文生成分镜草稿，用户确认后用 MiniMax TTS 或火山引擎 Agent Plan 生成配音、用视频模型逐镜生成动态画面，最后由本地 FFmpeg 合成 9:16 竖屏 MP4 并烧录中文字幕。
 
 ## 目录结构
 
@@ -30,7 +30,8 @@ outputs/<task-id>/                本地任务产物（不入库）
 
 ```bash
 MINIMAX_API_KEY=你的密钥
-MINIMAX_API_BASE=https://api.minimax.io   # 国内账号用 https://api.minimax.cn
+MINIMAX_API_BASE=https://api.minimax.cn
+VOLCENGINE_API_KEY=你的AgentPlan专属密钥  # 使用火山配音时配置
 ```
 
 ## 测试
@@ -41,4 +42,4 @@ python -m pytest skills/dove-short-video/tests
 
 ## 当前状态
 
-方案与 Skill 骨架阶段。付费提交、预算账本与远程任务恢复尚未实现，详见 [`skills/dove-short-video/SKILL.md`](skills/dove-short-video/SKILL.md)。
+已实现 MiniMax 首次生成、有限的单镜重做，以及可选的火山 Agent Plan 配音。字幕和画面仍需人工检查；恢复与计费限制详见 [`skills/dove-short-video/SKILL.md`](skills/dove-short-video/SKILL.md)。

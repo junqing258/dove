@@ -85,7 +85,10 @@ def reserve(task_dir, batch_dir, task_limit, kind, object_id, fingerprint, upper
             key=(existing['kind'],existing['object_id'])
             counts[key]=counts.get(key,0)+1
         redo_count=sum(max(0,n-1) for n in counts.values())
-        if counts.get((kind,object_id),0) and redo_count >= 2:
+        revoice_file=task_dir/'revoice-authorization.json'
+        authorization=read(revoice_file) if revoice_file.exists() else {}
+        voice_replacement=(kind=='tts' and authorization.get('revision')==revision and object_id in authorization.get('shot_ids',[]) and not any(a['kind']==kind and a['object_id']==object_id and a['revision']==revision for a in task['attempts'].values()))
+        if counts.get((kind,object_id),0) and redo_count >= 2 and not voice_replacement:
             raise BudgetError('task redo limit exceeded')
         if _total(task['attempts']) + upper > task_limit or _total(batch['attempts']) + upper > batch['limit']:
             raise BudgetError('budget exceeded')

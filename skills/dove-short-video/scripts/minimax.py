@@ -83,15 +83,16 @@ def confirmed(p):
 
 def ensure_settings(p, cfg):
     m,d=confirmed(p)
+    path=p/'confirmed'/f"{m['confirmed_revision']}.settings.json"
+    existing=read(path) if path.exists() else {}
     settings={'revision':m['confirmed_revision'],'site':cfg['base'],'currency':'CNY',
               'model_tts':'speech-2.8-turbo','voice':'male-qn-qingse','speed':1,
               'video_model':'MiniMax-H3-Lite','resolution':'768P','ratio':'9:16',
               'rate_snapshot':RATES,'task_limit_millionths':TASK_LIMIT,'batch_limit_millionths':BATCH_LIMIT}
     selected=d.get('settings',{}).get('tts_provider','minimax')
     if selected == 'volcengine':
-        settings.update(tts_provider='volcengine',model_tts='doubao-seed-tts-2.0',voice=d.get('settings',{}).get('voice',volcengine.DEFAULT_SPEAKER),tts_max_cny_per_character_millionths=300,tts_afp_per_10000_characters=1350)
+        settings.update(tts_provider='volcengine',model_tts='doubao-seed-tts-2.0',voice=volcengine.choose_speaker(d.get('settings',{}),existing),tts_max_cny_per_character_millionths=300,tts_afp_per_10000_characters=1350)
     elif selected != 'minimax': raise Stop('不支持的音频服务商')
-    path=p/'confirmed'/f"{m['confirmed_revision']}.settings.json"
     if path.exists():
         if read(path)!=settings: raise Stop('确认版本生成设置不一致')
     else: atomic(path,settings)
@@ -156,10 +157,16 @@ def tts(p, shot_id, cfg):
 
 def volcengine_tts(p, shot, manifest, draft):
     cfg=load_volcengine_config(ROOT)
-    speaker=draft.get('settings',{}).get('voice',volcengine.DEFAULT_SPEAKER)
+    snapshot=p/'confirmed'/f"{manifest['confirmed_revision']}.settings.json"
+    frozen=read(snapshot) if snapshot.exists() else {}
+    speaker=volcengine.choose_speaker(draft.get('settings',{}),frozen)
     body=volcengine.payload(shot['narration'],speaker)
     old=attempt_for(p,'tts',shot['id'])
-    if old: raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复提交")
+    if old:
+        path=p/'revoice-authorization.json'
+        permission=read(path) if path.exists() else {}
+        if (permission.get('revision')!=manifest['confirmed_revision'] or shot['id'] not in permission.get('shot_ids',[]) or old['revision']==manifest['confirmed_revision'] or old['state'] not in ('settled','completed_unsettled')):
+            raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复提交")
     # Treat all UTF-8 bytes as billable characters and reserve the documented
     # over-quota postpaid ceiling. Actual cash vs AFP remains unresolved.
     ceiling=max(1,len(shot['narration'].encode('utf-8')))*300
@@ -245,7 +252,9 @@ def build_plan(p):
     if path.exists() and any(a['kind']=='video' for a in read(p/'budget.json')['attempts'].values()):
         old=read(path)
         if old['shots']!=plan['shots'] or old['total_duration']!=plan['total_duration']:
-            raise Stop('已有视频提交，不能更改片段时间轴')
+            authorization=p/'revoice-authorization.json'
+            if not authorization.exists() or read(authorization).get('revision')!=m['confirmed_revision']:
+                raise Stop('已有视频提交，不能更改片段时间轴')
     atomic(path,plan)
     status(p,'生成中',current_step='视频片段计划完成',duration_seconds=total)
     print(json.dumps(plan,ensure_ascii=False,indent=2))
