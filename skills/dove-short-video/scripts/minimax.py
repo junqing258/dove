@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """MiniMax requests behind task locks and conservative budget reservations."""
+
 import argparse
 import hashlib
 import json
@@ -22,393 +23,810 @@ from ledger import BudgetError, initialize, reserve, update, reconcile
 from timeline import AlignmentError, map_cues, plan_segments
 
 ROOT = Path.cwd()
-BATCH = ROOT / 'outputs' / 'batches' / 'mvp-pilot-cn'
-RATES = {'tts_character': 200, 'h3_lite_second': 260000, 'h3_second': 500000}
+BATCH = ROOT / "outputs" / "batches" / "mvp-pilot-cn"
+RATES = {"tts_character": 200, "h3_lite_second": 260000, "h3_second": 500000}
 TASK_LIMIT = 35000000
 BATCH_LIMIT = 280000000
 
-class Stop(ValueError): pass
+
+class Stop(ValueError):
+    pass
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
+
 def binary_atomic(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix='.tmp-', dir=path.parent)
+    fd, name = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
     try:
-        with os.fdopen(fd, 'wb') as f:
-            f.write(content); f.flush(); os.fsync(f.fileno())
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(name, path)
         d = os.open(path.parent, os.O_RDONLY)
-        try: os.fsync(d)
-        finally: os.close(d)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
     finally:
-        if os.path.exists(name): os.unlink(name)
+        if os.path.exists(name):
+            os.unlink(name)
+
 
 def request(config, method, route, body=None):
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
-    req = urllib.request.Request(config['base']+route, data=data, method=method,
-       headers={'Authorization':'Bearer '+config['key'], 'Content-Type':'application/json'})
+    req = urllib.request.Request(
+        config["base"] + route,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": "Bearer " + config["key"],
+            "Content-Type": "application/json",
+        },
+    )
     # Never print exception text: it can contain request details.
     try:
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=90) as r: return json.load(r)
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=90) as r:
+            return json.load(r)
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        raise Stop('网络请求失败或响应无法确认；保留预留并暂停，不得自动重试') from None
+        raise Stop("网络请求失败或响应无法确认；保留预留并暂停，不得自动重试") from None
+
 
 def download(url):
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
-        raise Stop('服务返回的下载地址不是有效的 HTTPS 地址')
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        raise Stop("服务返回的下载地址不是有效的 HTTPS 地址")
     try:
         with urllib.request.urlopen(url, timeout=90) as r:
-            if urllib.parse.urlsplit(r.geturl()).scheme != 'https': raise Stop('下载跳转不是 HTTPS')
-            return r.read(200*1024*1024+1)
+            if urllib.parse.urlsplit(r.geturl()).scheme != "https":
+                raise Stop("下载跳转不是 HTTPS")
+            return r.read(200 * 1024 * 1024 + 1)
     except (urllib.error.URLError, TimeoutError, OSError):
-        raise Stop('素材下载失败；保留已有结果，稍后可重新下载') from None
+        raise Stop("素材下载失败；保留已有结果，稍后可重新下载") from None
+
 
 def setup(config):
-    if config['base'] != 'https://api.minimax.cn': raise Stop('此试跑账本仅支持国内站，国际站须另建价格快照')
-    if not (BATCH/'ledger.json').exists():
-        try: initialize(BATCH, config['base'], 'CNY', BATCH_LIMIT, RATES)
+    if config["base"] != "https://api.minimax.cn":
+        raise Stop("此试跑账本仅支持国内站，国际站须另建价格快照")
+    if not (BATCH / "ledger.json").exists():
+        try:
+            initialize(BATCH, config["base"], "CNY", BATCH_LIMIT, RATES)
         except BudgetError:
-            if not (BATCH/'ledger.json').exists(): raise
-    b = read(BATCH/'ledger.json')
-    if (b['site'], b['rates'], b['limit']) != (config['base'], RATES, BATCH_LIMIT): raise Stop('批次价格或站点与快照不符')
+            if not (BATCH / "ledger.json").exists():
+                raise
+    b = read(BATCH / "ledger.json")
+    if (b["site"], b["rates"], b["limit"]) != (config["base"], RATES, BATCH_LIMIT):
+        raise Stop("批次价格或站点与快照不符")
+
 
 def confirmed(p):
-    m = read(p/'manifest.json')
-    if m.get('state') == '待确认' or not m.get('confirmed_revision'): raise Stop('请先确认当前分镜')
-    return m, read(p/'confirmed'/f"{m['confirmed_revision']}.json")
+    m = read(p / "manifest.json")
+    if m.get("state") == "待确认" or not m.get("confirmed_revision"):
+        raise Stop("请先确认当前分镜")
+    return m, read(p / "confirmed" / f"{m['confirmed_revision']}.json")
+
 
 def ensure_settings(p, cfg):
-    m,d=confirmed(p)
-    path=p/'confirmed'/f"{m['confirmed_revision']}.settings.json"
-    existing=read(path) if path.exists() else {}
-    settings={'revision':m['confirmed_revision'],'site':cfg['base'],'currency':'CNY',
-              'model_tts':'speech-2.8-turbo','voice':'male-qn-qingse','speed':1,
-              'video_model':'MiniMax-H3-Lite','resolution':'768P','ratio':'9:16',
-              'rate_snapshot':RATES,'task_limit_millionths':TASK_LIMIT,'batch_limit_millionths':BATCH_LIMIT}
-    selected=d.get('settings',{}).get('tts_provider','minimax')
-    if selected == 'volcengine':
-        settings.update(tts_provider='volcengine',model_tts='doubao-seed-tts-2.0',voice=volcengine.choose_speaker(d.get('settings',{}),existing),tts_max_cny_per_character_millionths=300,tts_afp_per_10000_characters=1350)
-    elif selected != 'minimax': raise Stop('不支持的音频服务商')
+    m, d = confirmed(p)
+    path = p / "confirmed" / f"{m['confirmed_revision']}.settings.json"
+    existing = read(path) if path.exists() else {}
+    settings = {
+        "revision": m["confirmed_revision"],
+        "site": cfg["base"],
+        "currency": "CNY",
+        "model_tts": "speech-2.8-turbo",
+        "voice": "male-qn-qingse",
+        "speed": 1,
+        "video_model": "MiniMax-H3-Lite",
+        "resolution": "768P",
+        "ratio": "9:16",
+        "rate_snapshot": RATES,
+        "task_limit_millionths": TASK_LIMIT,
+        "batch_limit_millionths": BATCH_LIMIT,
+    }
+    selected = d.get("settings", {}).get("tts_provider", "minimax")
+    if selected == "volcengine":
+        settings.update(
+            tts_provider="volcengine",
+            model_tts="doubao-seed-tts-2.0",
+            voice=volcengine.choose_speaker(d.get("settings", {}), existing),
+            tts_max_cny_per_character_millionths=300,
+            tts_afp_per_10000_characters=1350,
+        )
+    elif selected != "minimax":
+        raise Stop("不支持的音频服务商")
     if path.exists():
-        if read(path)!=settings: raise Stop('确认版本生成设置不一致')
-    else: atomic(path,settings)
+        if read(path) != settings:
+            raise Stop("确认版本生成设置不一致")
+    else:
+        atomic(path, settings)
 
 
 def attempt_for(p, kind, object_id):
-    if not (p/'budget.json').exists(): return None
-    matches=[a for a in read(p/'budget.json')['attempts'].values() if a['kind']==kind and a['object_id']==object_id]
-    return max(matches,key=lambda a:(a['created_at'],a['id'])) if matches else None
+    if not (p / "budget.json").exists():
+        return None
+    matches = [
+        a
+        for a in read(p / "budget.json")["attempts"].values()
+        if a["kind"] == kind and a["object_id"] == object_id
+    ]
+    return max(matches, key=lambda a: (a["created_at"], a["id"])) if matches else None
+
 
 def digest(payload):
-    return hashlib.sha256(json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+
 
 def status(p, state, **kwargs):
-    m=read(p/'manifest.json'); m.update(state=state, **kwargs); atomic(p/'manifest.json',m)
+    m = read(p / "manifest.json")
+    m.update(state=state, **kwargs)
+    atomic(p / "manifest.json", m)
+
 
 def tts(p, shot_id, cfg):
-    m,d=confirmed(p)
-    shot=next((s for s in d['shots'] if s['id']==shot_id),None)
-    if not shot: raise Stop('分镜 ID 不存在')
-    selected=d.get('settings',{}).get('tts_provider','minimax')
-    if selected=='volcengine': return volcengine_tts(p,shot,m,d)
-    if selected!='minimax': raise Stop('不支持的音频服务商')
-    body={'model':'speech-2.8-turbo','text':shot['narration'],'stream':False,
-          'voice_setting':{'voice_id':'male-qn-qingse','speed':1,'vol':1,'pitch':0},
-          'audio_setting':{'sample_rate':32000,'bitrate':128000,'format':'mp3','channel':1},
-          'subtitle_enable':True,'subtitle_type':'word','output_format':'hex','language_boost':'Chinese'}
-    old=attempt_for(p,'tts',shot_id)
-    if old: raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复付费提交")
+    m, d = confirmed(p)
+    shot = next((s for s in d["shots"] if s["id"] == shot_id), None)
+    if not shot:
+        raise Stop("分镜 ID 不存在")
+    selected = d.get("settings", {}).get("tts_provider", "minimax")
+    if selected == "volcengine":
+        return volcengine_tts(p, shot, m, d)
+    if selected != "minimax":
+        raise Stop("不支持的音频服务商")
+    body = {
+        "model": "speech-2.8-turbo",
+        "text": shot["narration"],
+        "stream": False,
+        "voice_setting": {
+            "voice_id": "male-qn-qingse",
+            "speed": 1,
+            "vol": 1,
+            "pitch": 0,
+        },
+        "audio_setting": {
+            "sample_rate": 32000,
+            "bitrate": 128000,
+            "format": "mp3",
+            "channel": 1,
+        },
+        "subtitle_enable": True,
+        "subtitle_type": "word",
+        "output_format": "hex",
+        "language_boost": "Chinese",
+    }
+    old = attempt_for(p, "tts", shot_id)
+    if old:
+        raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复付费提交")
     # UTF-8 bytes times two is a conservative ceiling for this Chinese-only draft.
-    if any(not (ord(c)<128 or '\u3000'<=c<='\u303f' or '\u4e00'<=c<='\u9fff' or '\uff00'<=c<='\uffef') for c in shot['narration']):
-        raise Stop('文本包含未验证计费上界的字符')
-    ceiling=max(1,len(shot['narration'].encode('utf-8'))*2)*RATES['tts_character']
-    aid=reserve(p,BATCH,TASK_LIMIT,'tts',shot_id,digest(body),ceiling,m['confirmed_revision'])
-    status(p,'生成中',current_step=f'TTS {shot_id}',attempt_id=aid)
+    if any(
+        not (
+            ord(c) < 128
+            or "\u3000" <= c <= "\u303f"
+            or "\u4e00" <= c <= "\u9fff"
+            or "\uff00" <= c <= "\uffef"
+        )
+        for c in shot["narration"]
+    ):
+        raise Stop("文本包含未验证计费上界的字符")
+    ceiling = (
+        max(1, len(shot["narration"].encode("utf-8")) * 2) * RATES["tts_character"]
+    )
+    aid = reserve(
+        p,
+        BATCH,
+        TASK_LIMIT,
+        "tts",
+        shot_id,
+        digest(body),
+        ceiling,
+        m["confirmed_revision"],
+    )
+    status(p, "生成中", current_step=f"TTS {shot_id}", attempt_id=aid)
     try:
-        response=request(cfg,'POST','/v1/t2a_v2',body)
-        data=response.get('data') or {}; info=response.get('extra_info') or {}; code=(response.get('base_resp') or {}).get('status_code')
-        if code != 0 or not isinstance(data.get('audio'),str): raise Stop(f'TTS 未取得可确认结果（状态码 {code}）')
-        audio=bytes.fromhex(data['audio'])
-        usage=info.get('usage_characters')
-        if type(usage) is not int or usage <= 0 or usage*RATES['tts_character'] > ceiling: raise Stop('TTS 用量无法核对，保留预留')
-        if not audio: raise Stop('TTS 音频为空，保留预留')
-        subtitle=data.get('subtitle_file') or response.get('subtitle_file')
-        binary_atomic(p/'audio'/f'{aid}.mp3',audio)
-        meta={'attempt_id':aid,'shot_id':shot_id,'audio':str(p/'audio'/f'{aid}.mp3'), 'subtitle_url':subtitle,'trace_id':response.get('trace_id'),'usage_characters':usage}
-        atomic(p/'audio'/f'{aid}.json',meta)
-        update(p,BATCH,aid,state='settled',actual=usage*RATES['tts_character'])
+        response = request(cfg, "POST", "/v1/t2a_v2", body)
+        data = response.get("data") or {}
+        info = response.get("extra_info") or {}
+        code = (response.get("base_resp") or {}).get("status_code")
+        if code != 0 or not isinstance(data.get("audio"), str):
+            raise Stop(f"TTS 未取得可确认结果（状态码 {code}）")
+        audio = bytes.fromhex(data["audio"])
+        usage = info.get("usage_characters")
+        if (
+            type(usage) is not int
+            or usage <= 0
+            or usage * RATES["tts_character"] > ceiling
+        ):
+            raise Stop("TTS 用量无法核对，保留预留")
+        if not audio:
+            raise Stop("TTS 音频为空，保留预留")
+        subtitle = data.get("subtitle_file") or response.get("subtitle_file")
+        binary_atomic(p / "audio" / f"{aid}.mp3", audio)
+        meta = {
+            "attempt_id": aid,
+            "shot_id": shot_id,
+            "audio": str(p / "audio" / f"{aid}.mp3"),
+            "subtitle_url": subtitle,
+            "trace_id": response.get("trace_id"),
+            "usage_characters": usage,
+        }
+        atomic(p / "audio" / f"{aid}.json", meta)
+        update(p, BATCH, aid, state="settled", actual=usage * RATES["tts_character"])
         if subtitle:
-            sub=download(subtitle)
-            if len(sub)>200*1024*1024: raise Stop('字幕文件过大')
-            binary_atomic(p/'audio'/f'{aid}.subtitle',sub)
-        status(p,'生成中',current_step=f'TTS {shot_id} 完成')
-        print(json.dumps({'attempt':aid,'shot':shot_id,'duration':duration(meta['audio']),'subtitle_saved':bool(subtitle)},ensure_ascii=False))
+            sub = download(subtitle)
+            if len(sub) > 200 * 1024 * 1024:
+                raise Stop("字幕文件过大")
+            binary_atomic(p / "audio" / f"{aid}.subtitle", sub)
+        status(p, "生成中", current_step=f"TTS {shot_id} 完成")
+        print(
+            json.dumps(
+                {
+                    "attempt": aid,
+                    "shot": shot_id,
+                    "duration": duration(meta["audio"]),
+                    "subtitle_saved": bool(subtitle),
+                },
+                ensure_ascii=False,
+            )
+        )
     except Exception:
         try:
-            item=read(p/'budget.json')['attempts'][aid]
-            if item['state']=='reserved': update(p,BATCH,aid,state='unknown')
-            status(p,'结果未知' if item['state']=='reserved' else '暂停',current_step=f'TTS {shot_id}')
-        except Exception: pass
+            item = read(p / "budget.json")["attempts"][aid]
+            if item["state"] == "reserved":
+                update(p, BATCH, aid, state="unknown")
+            status(
+                p,
+                "结果未知" if item["state"] == "reserved" else "暂停",
+                current_step=f"TTS {shot_id}",
+            )
+        except Exception:
+            pass
         raise
 
+
 def volcengine_tts(p, shot, manifest, draft):
-    cfg=load_volcengine_config(ROOT)
-    snapshot=p/'confirmed'/f"{manifest['confirmed_revision']}.settings.json"
-    frozen=read(snapshot) if snapshot.exists() else {}
-    speaker=volcengine.choose_speaker(draft.get('settings',{}),frozen)
-    body=volcengine.payload(shot['narration'],speaker)
-    old=attempt_for(p,'tts',shot['id'])
+    cfg = load_volcengine_config(ROOT)
+    snapshot = p / "confirmed" / f"{manifest['confirmed_revision']}.settings.json"
+    frozen = read(snapshot) if snapshot.exists() else {}
+    speaker = volcengine.choose_speaker(draft.get("settings", {}), frozen)
+    body = volcengine.payload(shot["narration"], speaker)
+    old = attempt_for(p, "tts", shot["id"])
     if old:
-        path=p/'revoice-authorization.json'
-        permission=read(path) if path.exists() else {}
-        if (permission.get('revision')!=manifest['confirmed_revision'] or shot['id'] not in permission.get('shot_ids',[]) or old['revision']==manifest['confirmed_revision'] or old['state'] not in ('settled','completed_unsettled')):
+        path = p / "revoice-authorization.json"
+        permission = read(path) if path.exists() else {}
+        if (
+            permission.get("revision") != manifest["confirmed_revision"]
+            or shot["id"] not in permission.get("shot_ids", [])
+            or old["revision"] == manifest["confirmed_revision"]
+            or old["state"] not in ("settled", "completed_unsettled")
+        ):
             raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复提交")
     # Treat all UTF-8 bytes as billable characters and reserve the documented
     # over-quota postpaid ceiling. Actual cash vs AFP remains unresolved.
-    ceiling=max(1,len(shot['narration'].encode('utf-8')))*300
-    aid=reserve(p,BATCH,TASK_LIMIT,'tts',shot['id'],digest(body),ceiling,manifest['confirmed_revision'])
-    status(p,'生成中',current_step=f"火山配音 {shot['id']}",attempt_id=aid)
+    ceiling = max(1, len(shot["narration"].encode("utf-8"))) * 300
+    aid = reserve(
+        p,
+        BATCH,
+        TASK_LIMIT,
+        "tts",
+        shot["id"],
+        digest(body),
+        ceiling,
+        manifest["confirmed_revision"],
+    )
+    status(p, "生成中", current_step=f"火山配音 {shot['id']}", attempt_id=aid)
     try:
-        audio,rows,usage,logid=volcengine.synthesize(cfg,body,aid)
-        audio_path=p/'audio'/f'{aid}.mp3'
-        binary_atomic(audio_path,audio)
+        audio, rows, usage, logid = volcengine.synthesize(cfg, body, aid)
+        audio_path = p / "audio" / f"{aid}.mp3"
+        binary_atomic(audio_path, audio)
         # Preserve exact returned word timings in the format used by timeline.py.
-        atomic(p/'audio'/f'{aid}.subtitle',rows)
-        atomic(p/'audio'/f'{aid}.json',{'attempt_id':aid,'shot_id':shot['id'],'provider':'volcengine_agent_plan','audio':str(audio_path),'log_id':logid,'usage':usage,'estimated_afp_upper':len(shot['narration'].encode('utf-8'))*0.135,'cash_reservation_millionths':ceiling})
+        atomic(p / "audio" / f"{aid}.subtitle", rows)
+        atomic(
+            p / "audio" / f"{aid}.json",
+            {
+                "attempt_id": aid,
+                "shot_id": shot["id"],
+                "provider": "volcengine_agent_plan",
+                "audio": str(audio_path),
+                "log_id": logid,
+                "usage": usage,
+                "estimated_afp_upper": len(shot["narration"].encode("utf-8")) * 0.135,
+                "cash_reservation_millionths": ceiling,
+            },
+        )
         duration(audio_path)
-        update(p,BATCH,aid,state='completed_unsettled')
-        status(p,'生成中',current_step=f"火山配音 {shot['id']} 完成（待账单核对）")
-        print(json.dumps({'attempt':aid,'shot':shot['id'],'duration':duration(audio_path),'usage':usage,'log_id':logid,'reservation_cny':ceiling/1000000},ensure_ascii=False))
+        update(p, BATCH, aid, state="completed_unsettled")
+        status(p, "生成中", current_step=f"火山配音 {shot['id']} 完成（待账单核对）")
+        print(
+            json.dumps(
+                {
+                    "attempt": aid,
+                    "shot": shot["id"],
+                    "duration": duration(audio_path),
+                    "usage": usage,
+                    "log_id": logid,
+                    "reservation_cny": ceiling / 1000000,
+                },
+                ensure_ascii=False,
+            )
+        )
     except Exception:
         try:
-            item=read(p/'budget.json')['attempts'][aid]
-            if item['state']=='reserved': update(p,BATCH,aid,state='unknown')
-            status(p,'结果未知',current_step=f"火山配音 {shot['id']}")
-        except Exception: pass
+            item = read(p / "budget.json")["attempts"][aid]
+            if item["state"] == "reserved":
+                update(p, BATCH, aid, state="unknown")
+            status(p, "结果未知", current_step=f"火山配音 {shot['id']}")
+        except Exception:
+            pass
         raise
+
 
 def recover_tts(p, shot_id):
     confirmed(p)
-    a=attempt_for(p,'tts',shot_id)
-    if not a: raise Stop('未找到该分镜配音尝试')
-    meta_path=p/'audio'/f"{a['id']}.json"
-    audio_path=p/'audio'/f"{a['id']}.mp3"
+    a = attempt_for(p, "tts", shot_id)
+    if not a:
+        raise Stop("未找到该分镜配音尝试")
+    meta_path = p / "audio" / f"{a['id']}.json"
+    audio_path = p / "audio" / f"{a['id']}.mp3"
     if not meta_path.exists() or not audio_path.exists():
-        raise Stop('没有可核验的同步配音响应，继续保留预留，禁止自动重试')
-    meta=read(meta_path)
-    if meta.get('attempt_id')!=a['id'] or meta.get('shot_id')!=shot_id: raise Stop('配音元数据与尝试不匹配')
-    if meta.get('provider')=='volcengine_agent_plan':
-        if not (p/'audio'/f"{a['id']}.subtitle").exists(): raise Stop('时间戳素材缺失，保留预留')
+        raise Stop("没有可核验的同步配音响应，继续保留预留，禁止自动重试")
+    meta = read(meta_path)
+    if meta.get("attempt_id") != a["id"] or meta.get("shot_id") != shot_id:
+        raise Stop("配音元数据与尝试不匹配")
+    if meta.get("provider") == "volcengine_agent_plan":
+        if not (p / "audio" / f"{a['id']}.subtitle").exists():
+            raise Stop("时间戳素材缺失，保留预留")
         duration(audio_path)
-        if a['state'] in ('reserved','unknown'): update(p,BATCH,a['id'],state='completed_unsettled')
-        elif a['state'] not in ('settled','completed_unsettled'): raise Stop('配音尝试状态不支持恢复')
-        status(p,'生成中',current_step=f'已恢复火山配音 {shot_id}')
+        if a["state"] in ("reserved", "unknown"):
+            update(p, BATCH, a["id"], state="completed_unsettled")
+        elif a["state"] not in ("settled", "completed_unsettled"):
+            raise Stop("配音尝试状态不支持恢复")
+        status(p, "生成中", current_step=f"已恢复火山配音 {shot_id}")
         return
-    usage=meta.get('usage_characters')
-    if type(usage) is not int or usage<=0 or usage*RATES['tts_character']>a['reserved']: raise Stop('配音用量不可核验')
+    usage = meta.get("usage_characters")
+    if (
+        type(usage) is not int
+        or usage <= 0
+        or usage * RATES["tts_character"] > a["reserved"]
+    ):
+        raise Stop("配音用量不可核验")
     duration(audio_path)
-    if a['state'] in ('reserved','unknown'):
-        update(p,BATCH,a['id'],state='settled',actual=usage*RATES['tts_character'])
-    elif a['state']!='settled': raise Stop('配音尝试状态不支持恢复')
-    subtitle_path=p/'audio'/f"{a['id']}.subtitle"
+    if a["state"] in ("reserved", "unknown"):
+        update(
+            p, BATCH, a["id"], state="settled", actual=usage * RATES["tts_character"]
+        )
+    elif a["state"] != "settled":
+        raise Stop("配音尝试状态不支持恢复")
+    subtitle_path = p / "audio" / f"{a['id']}.subtitle"
     if not subtitle_path.exists():
-        if not meta.get('subtitle_url'): raise Stop('未保存字幕地址，需人工处理')
-        sub=download(meta['subtitle_url'])
-        if len(sub)>200*1024*1024: raise Stop('字幕文件过大')
-        binary_atomic(subtitle_path,sub)
-    status(p,'生成中',current_step=f'已恢复配音 {shot_id}')
-    print(json.dumps({'shot':shot_id,'attempt':a['id'],'subtitle_saved':True},ensure_ascii=False))
+        if not meta.get("subtitle_url"):
+            raise Stop("未保存字幕地址，需人工处理")
+        sub = download(meta["subtitle_url"])
+        if len(sub) > 200 * 1024 * 1024:
+            raise Stop("字幕文件过大")
+        binary_atomic(subtitle_path, sub)
+    status(p, "生成中", current_step=f"已恢复配音 {shot_id}")
+    print(
+        json.dumps(
+            {"shot": shot_id, "attempt": a["id"], "subtitle_saved": True},
+            ensure_ascii=False,
+        )
+    )
 
-def audio_total(p,d):
-    total=0
-    for s in d['shots']:
-        a=attempt_for(p,'tts',s['id'])
-        if not a or a['state'] not in ('settled','completed_unsettled'): raise Stop('请先完成全部分镜配音')
-        file=p/'audio'/f"{a['id']}.mp3"
-        if not file.exists(): raise Stop('配音素材缺失')
-        total+=duration(file)
+
+def audio_total(p, d):
+    total = 0
+    for s in d["shots"]:
+        a = attempt_for(p, "tts", s["id"])
+        if not a or a["state"] not in ("settled", "completed_unsettled"):
+            raise Stop("请先完成全部分镜配音")
+        file = p / "audio" / f"{a['id']}.mp3"
+        if not file.exists():
+            raise Stop("配音素材缺失")
+        total += duration(file)
     return total
 
+
 def build_plan(p):
-    m,d=confirmed(p)
-    total=audio_total(p,d)
-    shots=[]
-    for shot in d['shots']:
-        a=attempt_for(p,'tts',shot['id'])
-        audio=p/'audio'/f"{a['id']}.mp3"
-        subtitle=p/'audio'/f"{a['id']}.subtitle"
-        if not subtitle.exists(): raise Stop('缺少时间戳文件：'+shot['id'])
-        try: cues=map_cues(shot['narration'],read(subtitle),duration(audio))
-        except (AlignmentError,ValueError,KeyError,TypeError) as exc: raise Stop(f"字幕需人工核对 {shot['id']}: {exc}") from None
-        parts=plan_segments(duration(audio),cues)
-        for i,part in enumerate(parts,1): part['id']=f"{shot['id']}-{i}"
-        shots.append({'id':shot['id'],'audio':str(audio),'audio_sha256':fingerprint(audio),'cues':cues,'parts':parts})
-    plan={'revision':m['confirmed_revision'],'total_duration':total,'shots':shots}
-    path=p/'video-plan.json'
-    if path.exists() and any(a['kind']=='video' for a in read(p/'budget.json')['attempts'].values()):
-        old=read(path)
-        if old['shots']!=plan['shots'] or old['total_duration']!=plan['total_duration']:
-            authorization=p/'revoice-authorization.json'
-            if not authorization.exists() or read(authorization).get('revision')!=m['confirmed_revision']:
-                raise Stop('已有视频提交，不能更改片段时间轴')
-    atomic(path,plan)
-    status(p,'生成中',current_step='视频片段计划完成',duration_seconds=total)
-    print(json.dumps(plan,ensure_ascii=False,indent=2))
+    m, d = confirmed(p)
+    total = audio_total(p, d)
+    shots = []
+    for shot in d["shots"]:
+        a = attempt_for(p, "tts", shot["id"])
+        audio = p / "audio" / f"{a['id']}.mp3"
+        subtitle = p / "audio" / f"{a['id']}.subtitle"
+        if not subtitle.exists():
+            raise Stop("缺少时间戳文件：" + shot["id"])
+        try:
+            cues = map_cues(shot["narration"], read(subtitle), duration(audio))
+        except (AlignmentError, ValueError, KeyError, TypeError) as exc:
+            raise Stop(f"字幕需人工核对 {shot['id']}: {exc}") from None
+        parts = plan_segments(duration(audio), cues)
+        for i, part in enumerate(parts, 1):
+            part["id"] = f"{shot['id']}-{i}"
+        shots.append(
+            {
+                "id": shot["id"],
+                "audio": str(audio),
+                "audio_sha256": fingerprint(audio),
+                "cues": cues,
+                "parts": parts,
+            }
+        )
+    plan = {
+        "revision": m["confirmed_revision"],
+        "total_duration": total,
+        "shots": shots,
+    }
+    path = p / "video-plan.json"
+    if path.exists() and any(
+        a["kind"] == "video" for a in read(p / "budget.json")["attempts"].values()
+    ):
+        old = read(path)
+        if (
+            old["shots"] != plan["shots"]
+            or old["total_duration"] != plan["total_duration"]
+        ):
+            authorization = p / "revoice-authorization.json"
+            if (
+                not authorization.exists()
+                or read(authorization).get("revision") != m["confirmed_revision"]
+            ):
+                raise Stop("已有视频提交，不能更改片段时间轴")
+    atomic(path, plan)
+    status(p, "生成中", current_step="视频片段计划完成", duration_seconds=total)
+    print(json.dumps(plan, ensure_ascii=False, indent=2))
+
 
 def make_assets(p):
-    m,d=confirmed(p)
-    plan=read(p/'video-plan.json')
-    if plan['revision']!=m['confirmed_revision']: raise Stop('视频计划与确认版本不符')
-    output=[]; total=0.0
-    for shot in plan['shots']:
-        if fingerprint(shot['audio'])!=shot['audio_sha256']: raise Stop('配音发生变化，请重新规划')
-        clips=[]
-        for part in shot['parts']:
-            attempt=attempt_for(p,'video',part['id'])
-            if not attempt or attempt['state']!='settled': raise Stop('视频片段尚未完成：'+part['id'])
-            source=p/'clips'/f"{attempt['id']}.mp4"
-            if not source.exists(): raise Stop('视频片段文件缺失：'+part['id'])
-            overrides_path=p/'clip-overrides.json'
-            overrides=read(overrides_path) if overrides_path.exists() else {}
-            override=overrides.get(attempt['id'])
+    m, d = confirmed(p)
+    plan = read(p / "video-plan.json")
+    if plan["revision"] != m["confirmed_revision"]:
+        raise Stop("视频计划与确认版本不符")
+    output = []
+    total = 0.0
+    for shot in plan["shots"]:
+        if fingerprint(shot["audio"]) != shot["audio_sha256"]:
+            raise Stop("配音发生变化，请重新规划")
+        clips = []
+        for part in shot["parts"]:
+            attempt = attempt_for(p, "video", part["id"])
+            if not attempt or attempt["state"] != "settled":
+                raise Stop("视频片段尚未完成：" + part["id"])
+            source = p / "clips" / f"{attempt['id']}.mp4"
+            if not source.exists():
+                raise Stop("视频片段文件缺失：" + part["id"])
+            overrides_path = p / "clip-overrides.json"
+            overrides = read(overrides_path) if overrides_path.exists() else {}
+            override = overrides.get(attempt["id"])
             if override:
-                corrected=Path(override['path'])
-                if fingerprint(source)!=override['source_sha256'] or fingerprint(corrected)!=override['output_sha256']:
-                    raise Stop('本地修正片段与记录不符：'+part['id'])
-                source=corrected
-            frames=round((total+part['end'])*30)-round((total+part['start'])*30)
-            if frames<=0: raise Stop('视频片段小于一帧')
-            target=p/'clips'/f"{attempt['id']}-trim.mp4"
-            temp=p/'clips'/f".{attempt['id']}-trim.tmp.mp4"
+                corrected = Path(override["path"])
+                if (
+                    fingerprint(source) != override["source_sha256"]
+                    or fingerprint(corrected) != override["output_sha256"]
+                ):
+                    raise Stop("本地修正片段与记录不符：" + part["id"])
+                source = corrected
+            frames = round((total + part["end"]) * 30) - round(
+                (total + part["start"]) * 30
+            )
+            if frames <= 0:
+                raise Stop("视频片段小于一帧")
+            target = p / "clips" / f"{attempt['id']}-trim.mp4"
+            temp = p / "clips" / f".{attempt['id']}-trim.tmp.mp4"
             try:
-                subprocess.run(['ffmpeg','-v','error','-y','-i',str(source),'-an','-vf','fps=30', '-frames:v',str(frames),'-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p',str(temp)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
-            except subprocess.CalledProcessError: raise Stop('视频片段裁切失败：'+part['id']) from None
-            os.replace(temp,target); clips.append(str(target))
-        output.append({'id':shot['id'],'audio':shot['audio'],'clips':clips,'cues':shot['cues']})
-        total+=duration(shot['audio'])
-    atomic(p/'assets.json',{'shots':output})
-    print(str(p/'assets.json'))
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-y",
+                        "-i",
+                        str(source),
+                        "-an",
+                        "-vf",
+                        "fps=30",
+                        "-frames:v",
+                        str(frames),
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-pix_fmt",
+                        "yuv420p",
+                        str(temp),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except subprocess.CalledProcessError:
+                raise Stop("视频片段裁切失败：" + part["id"]) from None
+            os.replace(temp, target)
+            clips.append(str(target))
+        output.append(
+            {
+                "id": shot["id"],
+                "audio": shot["audio"],
+                "clips": clips,
+                "cues": shot["cues"],
+            }
+        )
+        total += duration(shot["audio"])
+    atomic(p / "assets.json", {"shots": output})
+    print(str(p / "assets.json"))
+
 
 def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
-    m,d=confirmed(p)
-    shot=next((s for s in d['shots'] if s['id']==shot_id),None)
-    if not shot: raise Stop('分镜 ID 不存在')
-    total=audio_total(p,d)
-    if not 30<=total<=60:
-        approval=p/'duration-approval.json'
-        expected=None
+    m, d = confirmed(p)
+    shot = next((s for s in d["shots"] if s["id"] == shot_id), None)
+    if not shot:
+        raise Stop("分镜 ID 不存在")
+    total = audio_total(p, d)
+    if not 30 <= total <= 60:
+        approval = p / "duration-approval.json"
+        expected = None
         if approval.exists():
-            hashes={s['id']:fingerprint(p/'audio'/f"{attempt_for(p,'tts',s['id'])['id']}.mp3") for s in d['shots']}
-            expected={'revision':m['confirmed_revision'],'audio_sha256':hashes}
-        if not approval.exists() or read(approval)!=expected:
-            status(p,'暂停',current_step='等待超出目标时长的继续决定',duration_seconds=total)
-            raise Stop(f'配音 {total:.3f} 秒，超出 30–60 秒；必须先记录用户对该确认版本的继续决定')
-    if not 4<=seconds<=15: raise Stop('视频请求时长须为 4–15 秒')
-    plan_path=p/'video-plan.json'
+            hashes = {
+                s["id"]: fingerprint(
+                    p / "audio" / f"{attempt_for(p,'tts',s['id'])['id']}.mp3"
+                )
+                for s in d["shots"]
+            }
+            expected = {"revision": m["confirmed_revision"], "audio_sha256": hashes}
+        if not approval.exists() or read(approval) != expected:
+            status(
+                p,
+                "暂停",
+                current_step="等待超出目标时长的继续决定",
+                duration_seconds=total,
+            )
+            raise Stop(
+                f"配音 {total:.3f} 秒，超出 30–60 秒；必须先记录用户对该确认版本的继续决定"
+            )
+    if not 4 <= seconds <= 15:
+        raise Stop("视频请求时长须为 4–15 秒")
+    plan_path = p / "video-plan.json"
     if plan_path.exists():
-        plan=read(plan_path)
-        if plan['revision']!=m['confirmed_revision']: raise Stop('视频计划与确认版本不符')
-        planned=next((x for x in plan['shots'] if x['id']==shot_id),None)
-        if not planned or fingerprint(planned['audio'])!=planned['audio_sha256']: raise Stop('配音发生变化，请重新规划')
-        if part_number<1 or part_number>len(planned['parts']): raise Stop('片段序号不存在')
-        part=planned['parts'][part_number-1]
-        if seconds!=part['seconds']: raise Stop('请求时长必须等于计划时长')
+        plan = read(plan_path)
+        if plan["revision"] != m["confirmed_revision"]:
+            raise Stop("视频计划与确认版本不符")
+        planned = next((x for x in plan["shots"] if x["id"] == shot_id), None)
+        if not planned or fingerprint(planned["audio"]) != planned["audio_sha256"]:
+            raise Stop("配音发生变化，请重新规划")
+        if part_number < 1 or part_number > len(planned["parts"]):
+            raise Stop("片段序号不存在")
+        part = planned["parts"][part_number - 1]
+        if seconds != part["seconds"]:
+            raise Stop("请求时长必须等于计划时长")
     else:
-        aid_audio=attempt_for(p,'tts',shot_id)['id']; required=duration(p/'audio'/f'{aid_audio}.mp3')
-        if required > 15 or part_number!=1: raise Stop('需要先生成多片段计划')
-        if seconds < math.ceil(required): raise Stop('画面不足以覆盖配音')
-    body={'model':'MiniMax-H3-Lite','content':[{'type':'text','text':d['visual_style']+'。'+shot['prompt']}], 'resolution':'768P','duration':seconds,'ratio':'9:16','generate_audio':False}
-    old=attempt_for(p,'video',f'{shot_id}-{part_number}')
+        aid_audio = attempt_for(p, "tts", shot_id)["id"]
+        required = duration(p / "audio" / f"{aid_audio}.mp3")
+        if required > 15 or part_number != 1:
+            raise Stop("需要先生成多片段计划")
+        if seconds < math.ceil(required):
+            raise Stop("画面不足以覆盖配音")
+    body = {
+        "model": "MiniMax-H3-Lite",
+        "content": [
+            {"type": "text", "text": d["visual_style"] + "。" + shot["prompt"]}
+        ],
+        "resolution": "768P",
+        "duration": seconds,
+        "ratio": "9:16",
+        "generate_audio": False,
+    }
+    old = attempt_for(p, "video", f"{shot_id}-{part_number}")
     if old:
-        if not redo: raise Stop(f"该片段已有尝试 {old['id']}（{old['state']}）；查询原任务，不要重复提交")
-        if old['state']!='settled': raise Stop('原片段结果未确认，不允许重做')
-        if old['revision']==m['confirmed_revision'] or old['fingerprint']==digest(body): raise Stop('重做需要已确认的新提示词版本；禁止重复提交')
-        if not m.get('latest_success'): raise Stop('重做要求保留已有成功版本')
-    elif redo: raise Stop('没有可重做的原片段')
-    aid=reserve(p,BATCH,TASK_LIMIT,'video',f'{shot_id}-{part_number}',digest(body),seconds*RATES['h3_lite_second'],m['confirmed_revision'])
-    status(p,'生成中',current_step=f'视频 {shot_id}',attempt_id=aid)
+        if not redo:
+            raise Stop(
+                f"该片段已有尝试 {old['id']}（{old['state']}）；查询原任务，不要重复提交"
+            )
+        if old["state"] != "settled":
+            raise Stop("原片段结果未确认，不允许重做")
+        if old["revision"] == m["confirmed_revision"] or old["fingerprint"] == digest(
+            body
+        ):
+            raise Stop("重做需要已确认的新提示词版本；禁止重复提交")
+        if not m.get("latest_success"):
+            raise Stop("重做要求保留已有成功版本")
+    elif redo:
+        raise Stop("没有可重做的原片段")
+    aid = reserve(
+        p,
+        BATCH,
+        TASK_LIMIT,
+        "video",
+        f"{shot_id}-{part_number}",
+        digest(body),
+        seconds * RATES["h3_lite_second"],
+        m["confirmed_revision"],
+    )
+    status(p, "生成中", current_step=f"视频 {shot_id}", attempt_id=aid)
     try:
-        result=request(cfg,'POST','/v2/video_generation',body)
-        remote=str(result.get('task_id') or '')
-        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',remote): raise Stop('提交响应未包含有效远端任务 ID')
-        update(p,BATCH,aid,state='submitted',remote_id=remote)
-        status(p,'生成中',current_step=f'视频 {shot_id} 已提交',attempt_id=aid)
-        print(json.dumps({'attempt':aid,'remote_id':remote,'shot':shot_id},ensure_ascii=False))
+        result = request(cfg, "POST", "/v2/video_generation", body)
+        remote = str(result.get("task_id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote):
+            raise Stop("提交响应未包含有效远端任务 ID")
+        update(p, BATCH, aid, state="submitted", remote_id=remote)
+        status(p, "生成中", current_step=f"视频 {shot_id} 已提交", attempt_id=aid)
+        print(
+            json.dumps(
+                {"attempt": aid, "remote_id": remote, "shot": shot_id},
+                ensure_ascii=False,
+            )
+        )
     except Exception:
         try:
-            item=read(p/'budget.json')['attempts'][aid]
-            if item['state']=='reserved': update(p,BATCH,aid,state='unknown'); status(p,'结果未知',current_step=f'视频 {shot_id}')
-        except Exception: pass
+            item = read(p / "budget.json")["attempts"][aid]
+            if item["state"] == "reserved":
+                update(p, BATCH, aid, state="unknown")
+                status(p, "结果未知", current_step=f"视频 {shot_id}")
+        except Exception:
+            pass
         raise
+
 
 def poll(p, aid, cfg):
     confirmed(p)
-    a=read(p/'budget.json')['attempts'].get(aid)
-    if not a or a['kind']!='video' or not a.get('remote_id'): raise Stop('尝试不存在或没有可查询的远端任务 ID')
-    if time.time()-a['created_at']>7*86400 and not (p/'clips'/f'{aid}.mp4').exists():
-        if a['state']=='submitted': update(p,BATCH,aid,state='unknown')
-        status(p,'结果未知',current_step='远端查询已超过七天'); raise Stop('已超过七天查询窗口，保留预留')
-    result=request(cfg,'GET','/v2/query/video_generation/'+urllib.parse.quote(a['remote_id'],safe=''))
-    task=result.get('task') or {}; state=task.get('status')
-    if state in ('queued','running'):
-        print(json.dumps({'attempt':aid,'status':state})); return
-    if state!='succeeded':
-        if a['state']=='submitted': update(p,BATCH,aid,state='unknown')
-        status(p,'结果未知',current_step='视频任务终态需核对'); raise Stop(f'远端状态 {state}，保留预留')
-    url=(task.get('content') or {}).get('url'); usage=(task.get('usage') or {}).get('output_seconds')
-    if not url or type(usage) not in (int,float) or not math.isfinite(usage) or usage<=0: raise Stop('视频结果或计费用量缺失，保留预留')
-    actual=math.ceil(usage*RATES['h3_lite_second'])
-    if actual>a['reserved']: raise Stop('实际用量超出预留，暂停核对')
-    meta={'attempt_id':aid,'remote_id':a['remote_id'],'url':url,'output_seconds':usage}
-    atomic(p/'clips'/f'{aid}.json',meta)
-    raw=download(url)
-    if len(raw)>200*1024*1024: raise Stop('视频文件过大')
-    path=p/'clips'/f'{aid}.mp4'; binary_atomic(path,raw)
+    a = read(p / "budget.json")["attempts"].get(aid)
+    if not a or a["kind"] != "video" or not a.get("remote_id"):
+        raise Stop("尝试不存在或没有可查询的远端任务 ID")
+    if (
+        time.time() - a["created_at"] > 7 * 86400
+        and not (p / "clips" / f"{aid}.mp4").exists()
+    ):
+        if a["state"] == "submitted":
+            update(p, BATCH, aid, state="unknown")
+        status(p, "结果未知", current_step="远端查询已超过七天")
+        raise Stop("已超过七天查询窗口，保留预留")
+    result = request(
+        cfg,
+        "GET",
+        "/v2/query/video_generation/" + urllib.parse.quote(a["remote_id"], safe=""),
+    )
+    task = result.get("task") or {}
+    state = task.get("status")
+    if state in ("queued", "running"):
+        print(json.dumps({"attempt": aid, "status": state}))
+        return
+    if state != "succeeded":
+        if a["state"] == "submitted":
+            update(p, BATCH, aid, state="unknown")
+        status(p, "结果未知", current_step="视频任务终态需核对")
+        raise Stop(f"远端状态 {state}，保留预留")
+    url = (task.get("content") or {}).get("url")
+    usage = (task.get("usage") or {}).get("output_seconds")
+    if (
+        not url
+        or type(usage) not in (int, float)
+        or not math.isfinite(usage)
+        or usage <= 0
+    ):
+        raise Stop("视频结果或计费用量缺失，保留预留")
+    actual = math.ceil(usage * RATES["h3_lite_second"])
+    if actual > a["reserved"]:
+        raise Stop("实际用量超出预留，暂停核对")
+    meta = {
+        "attempt_id": aid,
+        "remote_id": a["remote_id"],
+        "url": url,
+        "output_seconds": usage,
+    }
+    atomic(p / "clips" / f"{aid}.json", meta)
+    raw = download(url)
+    if len(raw) > 200 * 1024 * 1024:
+        raise Stop("视频文件过大")
+    path = p / "clips" / f"{aid}.mp4"
+    binary_atomic(path, raw)
     try:
-        media=probe(path)
-        stream=next(x for x in media['streams'] if x['codec_type']=='video')
-        if abs(stream['width']/stream['height']-9/16)>0.01: raise Stop('视频不是竖屏 9:16；请检查素材')
-        if duration(path)+0.05 < usage: raise Stop('视频时长不足；请检查素材')
-        subprocess.run(['ffmpeg','-v','error','-i',str(path),'-f','null','-'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
-    except subprocess.CalledProcessError: raise Stop('视频无法完整解码；保留素材并暂停') from None
-    if a['state'] in ('submitted','unknown'): update(p,BATCH,aid,state='settled',actual=actual)
-    status(p,'生成中',current_step='视频下载完成'); print(json.dumps({'attempt':aid,'path':str(path),'output_seconds':usage},ensure_ascii=False))
+        media = probe(path)
+        stream = next(x for x in media["streams"] if x["codec_type"] == "video")
+        if abs(stream["width"] / stream["height"] - 9 / 16) > 0.01:
+            raise Stop("视频不是竖屏 9:16；请检查素材")
+        if duration(path) + 0.05 < usage:
+            raise Stop("视频时长不足；请检查素材")
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError:
+        raise Stop("视频无法完整解码；保留素材并暂停") from None
+    if a["state"] in ("submitted", "unknown"):
+        update(p, BATCH, aid, state="settled", actual=actual)
+    status(p, "生成中", current_step="视频下载完成")
+    print(
+        json.dumps(
+            {"attempt": aid, "path": str(path), "output_seconds": usage},
+            ensure_ascii=False,
+        )
+    )
+
 
 def main():
-    parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest='command',required=True)
-    q=sub.add_parser('tts'); q.add_argument('task'); q.add_argument('shot')
-    q=sub.add_parser('video'); q.add_argument('task'); q.add_argument('shot'); q.add_argument('--seconds',type=int,required=True); q.add_argument('--part',type=int,default=1); q.add_argument('--redo',action='store_true')
-    q=sub.add_parser('poll'); q.add_argument('task'); q.add_argument('attempt')
-    q=sub.add_parser('accept-duration'); q.add_argument('task')
-    q=sub.add_parser('plan'); q.add_argument('task')
-    q=sub.add_parser('assets'); q.add_argument('task')
-    q=sub.add_parser('reconcile'); q.add_argument('task')
-    q=sub.add_parser('recover-tts'); q.add_argument('task'); q.add_argument('shot')
-    args=parser.parse_args(); p=task_path(args.task)
-    if not p.is_dir(): raise Stop('任务不存在')
-    cfg=load_config(ROOT)
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+    q = sub.add_parser("tts")
+    q.add_argument("task")
+    q.add_argument("shot")
+    q = sub.add_parser("video")
+    q.add_argument("task")
+    q.add_argument("shot")
+    q.add_argument("--seconds", type=int, required=True)
+    q.add_argument("--part", type=int, default=1)
+    q.add_argument("--redo", action="store_true")
+    q = sub.add_parser("poll")
+    q.add_argument("task")
+    q.add_argument("attempt")
+    q = sub.add_parser("accept-duration")
+    q.add_argument("task")
+    q = sub.add_parser("plan")
+    q.add_argument("task")
+    q = sub.add_parser("assets")
+    q.add_argument("task")
+    q = sub.add_parser("reconcile")
+    q.add_argument("task")
+    q = sub.add_parser("recover-tts")
+    q.add_argument("task")
+    q.add_argument("shot")
+    args = parser.parse_args()
+    p = task_path(args.task)
+    if not p.is_dir():
+        raise Stop("任务不存在")
+    cfg = load_config(ROOT)
     with lock(p):
         setup(cfg)
-        ensure_settings(p,cfg)
-        if args.command=='tts': tts(p,args.shot,cfg)
-        elif args.command=='video': video(p,args.shot,args.seconds,cfg,args.part,args.redo)
-        elif args.command=='poll': poll(p,args.attempt,cfg)
-        elif args.command=='plan': build_plan(p)
-        elif args.command=='assets': make_assets(p)
-        elif args.command=='reconcile': print(json.dumps({'reconciled':reconcile(p,BATCH,TASK_LIMIT)}))
-        elif args.command=='recover-tts': recover_tts(p,args.shot)
+        ensure_settings(p, cfg)
+        if args.command == "tts":
+            tts(p, args.shot, cfg)
+        elif args.command == "video":
+            video(p, args.shot, args.seconds, cfg, args.part, args.redo)
+        elif args.command == "poll":
+            poll(p, args.attempt, cfg)
+        elif args.command == "plan":
+            build_plan(p)
+        elif args.command == "assets":
+            make_assets(p)
+        elif args.command == "reconcile":
+            print(json.dumps({"reconciled": reconcile(p, BATCH, TASK_LIMIT)}))
+        elif args.command == "recover-tts":
+            recover_tts(p, args.shot)
         else:
-            m,d=confirmed(p); total=audio_total(p,d)
-            hashes={s['id']:fingerprint(p/'audio'/f"{attempt_for(p,'tts',s['id'])['id']}.mp3") for s in d['shots']}
-            atomic(p/'duration-approval.json',{'revision':m['confirmed_revision'],'audio_sha256':hashes})
-            status(p,'生成中',current_step='已确认配音时长',duration_seconds=total)
-            print(f'已记录版本 {m["confirmed_revision"]} 的配音时长 {total:.3f} 秒继续决定')
+            m, d = confirmed(p)
+            total = audio_total(p, d)
+            hashes = {
+                s["id"]: fingerprint(
+                    p / "audio" / f"{attempt_for(p,'tts',s['id'])['id']}.mp3"
+                )
+                for s in d["shots"]
+            }
+            atomic(
+                p / "duration-approval.json",
+                {"revision": m["confirmed_revision"], "audio_sha256": hashes},
+            )
+            status(p, "生成中", current_step="已确认配音时长", duration_seconds=total)
+            print(
+                f'已记录版本 {m["confirmed_revision"]} 的配音时长 {total:.3f} 秒继续决定'
+            )
 
-if __name__=='__main__':
-    try: main()
-    except (Stop,BudgetError,ValueError,KeyError,OSError) as e:
-        print('暂停：'+str(e),file=sys.stderr); sys.exit(1)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, BudgetError, ValueError, KeyError, OSError) as e:
+        print("暂停：" + str(e), file=sys.stderr)
+        sys.exit(1)
