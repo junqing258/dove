@@ -47,6 +47,20 @@ class LedgerTests(unittest.TestCase):
             update(self.task,self.batch,a,state='unknown')
             with self.assertRaises(BudgetError): reserve(self.task,self.batch,50,'video','s01','hash',1,1)
             self.assertEqual(read(self.batch/'ledger.json')['attempts'][a]['reserved'],40)
+    def test_video_redo_authorization_is_revision_and_part_scoped(self):
+        from dove import atomic
+        with lock(self.task):
+            for name in ('a','b','c'):
+                aid=reserve(self.task,self.batch,100,'video',name,'fp',1,1)
+                update(self.task,self.batch,aid,state='settled',actual=1)
+            for name in ('a','b'):
+                aid=reserve(self.task,self.batch,100,'video',name,'fp2',1,2)
+                update(self.task,self.batch,aid,state='settled',actual=1)
+            atomic(self.task/'video-redo-authorization.json',{'revision':3,'part_ids':['c']})
+            with self.assertRaises(BudgetError): reserve(self.task,self.batch,100,'video','a','fp3',1,3)
+            aid=reserve(self.task,self.batch,100,'video','c','fp3',1,3)
+            update(self.task,self.batch,aid,state='settled',actual=1)
+            with self.assertRaises(BudgetError): reserve(self.task,self.batch,100,'video','c','fp4',1,3)
     def test_budget_and_mismatch_fail_closed(self):
         with lock(self.task):
             with self.assertRaises(BudgetError): reserve(self.task,self.batch,50,'tts','s01','hash',51,1)

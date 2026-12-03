@@ -134,10 +134,20 @@ def reserve(
                 for a in task["attempts"].values()
             )
         )
+        video_file = task_dir / "video-redo-authorization.json"
+        video_authorization = read(video_file) if video_file.exists() else {}
+        authorized_video_redo = (
+            kind == "video"
+            and video_authorization.get("revision") == revision
+            and object_id in video_authorization.get("part_ids", [])
+            and not any(a["kind"] == kind and a["object_id"] == object_id
+                        and a["revision"] == revision for a in task["attempts"].values())
+        )
         if (
             counts.get((kind, object_id), 0)
             and redo_count >= 2
             and not voice_replacement
+            and not authorized_video_redo
         ):
             raise BudgetError("task redo limit exceeded")
         if (

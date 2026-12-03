@@ -2,6 +2,7 @@
 """在任务锁与保守预算预留的保护下发起 MiniMax 请求。"""
 
 import argparse
+import base64
 import hashlib
 import json
 import math
@@ -595,6 +596,49 @@ def make_assets(p):
     print(str(p / "assets.json"))
 
 
+def reference_image(draft, shot_id):
+    """Validate a confirmed local reference before creating any paid reservation."""
+    ref = draft.get("settings", {}).get("character_reference")
+    if ref is None:
+        return None
+    if not isinstance(ref, dict) or not isinstance(ref.get("shot_ids"), list):
+        raise Stop("角色参考图设置无效")
+    ids = ref["shot_ids"]
+    valid_ids = {shot["id"] for shot in draft["shots"]}
+    if not ids or any(not isinstance(x, str) or x not in valid_ids for x in ids) or len(ids) != len(set(ids)):
+        raise Stop("角色参考图分镜列表无效")
+    if shot_id not in ids:
+        return None
+    path_value, expected = ref.get("path"), ref.get("sha256")
+    if not isinstance(path_value, str) or not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+        raise Stop("角色参考图路径或摘要无效")
+    path = (ROOT / path_value).resolve()
+    if not path.is_relative_to(ROOT.resolve()) or not path.is_file():
+        raise Stop("角色参考图必须是工作区内的文件")
+    if path.stat().st_size > 30_000_000:
+        raise Stop("角色参考图超过 30 MB")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise Stop("角色参考图已变更，请重新确认草稿")
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        mime = 'png'
+    elif data.startswith(b'\xff\xd8\xff'):
+        mime = 'jpeg'
+    elif data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        mime = 'webp'
+    else:
+        raise Stop("角色参考图须为 PNG、JPEG 或 WebP")
+    try:
+        streams = probe(path)['streams']
+        stream = next(s for s in streams if s.get('codec_type') == 'video')
+        width, height = stream['width'], stream['height']
+        if not (256 <= width <= 5760 and 256 <= height <= 5760 and 0.4 <= width / height <= 2.5):
+            raise Stop("角色参考图尺寸或宽高比超出接口限制")
+    except (subprocess.SubprocessError, KeyError, StopIteration, ValueError):
+        raise Stop("角色参考图无法解码") from None
+    return {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64," + base64.b64encode(data).decode('ascii')}, "role": "reference_image"}
+
+
 def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
     m, d = confirmed(p)
     shot = next((s for s in d["shots"] if s["id"] == shot_id), None)
@@ -654,6 +698,10 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
         "ratio": "9:16",
         "generate_audio": False,
     }
+    reference = reference_image(d, shot_id)
+    if reference:
+        body["content"][0]["text"] += "。角色外观参考图1，保持面部、头饰、服装与道具一致。"
+        body["content"].append(reference)
     old = attempt_for(p, "video", f"{shot_id}-{part_number}")
     if old:
         if not redo:

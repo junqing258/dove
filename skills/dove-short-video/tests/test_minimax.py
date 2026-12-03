@@ -39,6 +39,24 @@ class APITests(unittest.TestCase):
         self.assertIn('401',str(caught.exception))
         self.assertNotIn('secret-detail',str(caught.exception))
         self.assertNotIn(self.cfg['key'],str(caught.exception))
+
+    def test_reference_image_is_bound_to_confirmed_bytes_and_shots(self):
+        import hashlib
+        import subprocess
+        image=self.root/'reference.png'
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=red:s=512x512','-frames:v','1','-y',str(image)],check=True)
+        draft=read(self.p/'confirmed'/'1.json')
+        draft['settings']={'character_reference':{'path':'reference.png','sha256':hashlib.sha256(image.read_bytes()).hexdigest(),'shot_ids':['s1']}}
+        atomic(self.p/'confirmed'/'1.json',draft)
+        with patch.object(mm,'ROOT',self.root), lock(self.p), patch.object(mm,'audio_total',return_value=30), patch.object(mm,'attempt_id_for',return_value='audio'), patch.object(mm,'duration',return_value=4), patch.object(mm,'request',return_value={'task_id':'ref1'}) as req:
+            mm.video(self.p,'s1',4,self.cfg)
+            content=req.call_args.args[3]['content']
+            self.assertEqual(content[1]['role'],'reference_image')
+            self.assertTrue(content[1]['image_url']['url'].startswith('data:image/png;base64,'))
+            self.assertIn('参考图1',content[0]['text'])
+            image.write_bytes(b'changed')
+            with self.assertRaisesRegex(mm.Stop,'已变更'): mm.reference_image(draft,'s1')
+            self.assertIsNone(mm.reference_image(draft,'other'))
     def test_unknown_tts_never_resubmits(self):
         with lock(self.p), patch.object(mm,'request',side_effect=mm.Stop('timeout')) as call:
             with self.assertRaises(mm.Stop): mm.tts(self.p,'s1',self.cfg)
