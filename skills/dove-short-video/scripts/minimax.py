@@ -596,19 +596,10 @@ def make_assets(p):
     print(str(p / "assets.json"))
 
 
-def reference_image(draft, shot_id):
-    """Validate a confirmed local reference before creating any paid reservation."""
-    ref = draft.get("settings", {}).get("character_reference")
-    if ref is None:
-        return None
-    if not isinstance(ref, dict) or not isinstance(ref.get("shot_ids"), list):
-        raise Stop("角色参考图设置无效")
-    ids = ref["shot_ids"]
-    valid_ids = {shot["id"] for shot in draft["shots"]}
-    if not ids or any(not isinstance(x, str) or x not in valid_ids for x in ids) or len(ids) != len(set(ids)):
-        raise Stop("角色参考图分镜列表无效")
-    if shot_id not in ids:
-        return None
+def image_item(ref):
+    """Validate confirmed image bytes before creating any paid reservation."""
+    if not isinstance(ref, dict):
+        raise Stop("参考图设置无效")
     path_value, expected = ref.get("path"), ref.get("sha256")
     if not isinstance(path_value, str) or not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
         raise Stop("角色参考图路径或摘要无效")
@@ -637,6 +628,19 @@ def reference_image(draft, shot_id):
     except (subprocess.SubprocessError, KeyError, StopIteration, ValueError):
         raise Stop("角色参考图无法解码") from None
     return {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64," + base64.b64encode(data).decode('ascii')}, "role": "reference_image"}
+
+
+def reference_image(draft, shot_id):
+    ref = draft.get("settings", {}).get("character_reference")
+    if ref is None:
+        return None
+    if not isinstance(ref, dict) or not isinstance(ref.get("shot_ids"), list):
+        raise Stop("角色参考图设置无效")
+    ids = ref["shot_ids"]
+    valid_ids = {shot["id"] for shot in draft["shots"]}
+    if not ids or any(not isinstance(x, str) or x not in valid_ids for x in ids) or len(ids) != len(set(ids)):
+        raise Stop("角色参考图分镜列表无效")
+    return image_item(ref) if shot_id in ids else None
 
 
 def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
@@ -702,6 +706,13 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
     if reference:
         body["content"][0]["text"] += "。角色外观参考图1，保持面部、头饰、服装与道具一致。"
         body["content"].append(reference)
+    storyboard = shot.get("storyboard")
+    if d.get("settings", {}).get("storyboard_required") is True and not storyboard:
+        raise Stop("缺少已确认分镜图：" + shot_id)
+    if storyboard:
+        body["content"].append(image_item(storyboard))
+        number = len(body["content"]) - 1
+        body["content"][0]["text"] += f"。画面构图和场景参考图{number}，按文字要求呈现动作。"
     old = attempt_for(p, "video", f"{shot_id}-{part_number}")
     if old:
         if not redo:

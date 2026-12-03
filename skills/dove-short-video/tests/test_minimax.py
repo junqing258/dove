@@ -57,6 +57,28 @@ class APITests(unittest.TestCase):
             image.write_bytes(b'changed')
             with self.assertRaisesRegex(mm.Stop,'已变更'): mm.reference_image(draft,'s1')
             self.assertIsNone(mm.reference_image(draft,'other'))
+
+    def test_storyboard_and_character_references_are_both_submitted(self):
+        import hashlib
+        import subprocess
+        image=self.root/'board.png'
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=blue:s=512x512','-frames:v','1','-y',str(image)],check=True)
+        ref={'path':'board.png','sha256':hashlib.sha256(image.read_bytes()).hexdigest()}
+        draft=read(self.p/'confirmed'/'1.json')
+        draft['settings']={'storyboard_required':True,'character_reference':dict(ref,shot_ids=['s1'])}
+        draft['shots'][0]['storyboard']=ref
+        atomic(self.p/'confirmed'/'1.json',draft)
+        with patch.object(mm,'ROOT',self.root), lock(self.p), patch.object(mm,'audio_total',return_value=30), patch.object(mm,'attempt_id_for',return_value='audio'), patch.object(mm,'duration',return_value=4), patch.object(mm,'request',return_value={'task_id':'ref2'}) as req:
+            mm.video(self.p,'s1',4,self.cfg)
+            content=req.call_args.args[3]['content']
+            self.assertEqual([x['role'] for x in content[1:]],['reference_image','reference_image'])
+            self.assertIn('角色外观参考图1',content[0]['text'])
+            self.assertIn('构图和场景参考图2',content[0]['text'])
+            del draft['shots'][0]['storyboard']
+            atomic(self.p/'confirmed'/'1.json',draft)
+            with self.assertRaisesRegex(mm.Stop,'缺少已确认分镜图'):
+                mm.video(self.p,'s1',4,self.cfg)
+            self.assertEqual(req.call_count,1)
     def test_unknown_tts_never_resubmits(self):
         with lock(self.p), patch.object(mm,'request',side_effect=mm.Stop('timeout')) as call:
             with self.assertRaises(mm.Stop): mm.tts(self.p,'s1',self.cfg)
