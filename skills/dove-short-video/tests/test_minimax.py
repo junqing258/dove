@@ -79,6 +79,30 @@ class APITests(unittest.TestCase):
             with self.assertRaisesRegex(mm.Stop,'缺少已确认分镜图'):
                 mm.video(self.p,'s1',4,self.cfg)
             self.assertEqual(req.call_count,1)
+    def test_endpoint_images_follow_shot_boundaries(self):
+        import hashlib
+        import subprocess
+
+        path = self.root / "frame.png"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=blue:s=288x512", "-frames:v", "1", str(path)], check=True)
+        frame = {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        shot = {"id": "s1", "first_frame": frame, "last_frame": frame}
+        draft = {"settings": {"storyboard_required": True}}
+        with patch.object(mm, "ROOT", self.root):
+            for part, count, expected in [(1, 1, ["first_frame", "last_frame"]),
+                                          (1, 3, ["first_frame"]), (2, 3, []),
+                                          (3, 3, ["last_frame"])]:
+                body = {"content": [{"type": "text"}], "ratio": "9:16"}
+                mm.add_shot_images(body, draft, shot, part, count)
+                self.assertEqual([item["role"] for item in body["content"][1:]], expected)
+                self.assertEqual(body["ratio"], "adaptive" if expected else "9:16")
+            with self.assertRaisesRegex(mm.Stop, "互斥"):
+                mm.add_shot_images({}, draft, dict(shot, storyboard=frame), 1, 1)
+            draft["settings"]["character_reference"] = dict(frame, shot_ids=["s1"])
+            with self.assertRaisesRegex(mm.Stop, "互斥"):
+                mm.add_shot_images({}, draft, shot, 1, 1)
+
     def test_unknown_tts_never_resubmits(self):
         with lock(self.p), patch.object(mm,'request',side_effect=mm.Stop('timeout')) as call:
             with self.assertRaises(mm.Stop): mm.tts(self.p,'s1',self.cfg)

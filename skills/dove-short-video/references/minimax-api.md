@@ -19,4 +19,4 @@
 
 本地先检查变量存在、域名受支持，以及已获得该站点的按量费率。首次真实样片中，将一个短 TTS 请求和一个 4 秒、9:16、768P 的 H3 Lite 请求作为最小权限验证。模型、音色、时间戳和视频下载随样片一起验证，使用已经确认的内容，按实际任务预算记费。计划对照标准 H3 时，将最小对照片段计入同一预算。模型不可用时记录站点、模型、错误码和可用请求标识，保留草稿，等待用户决定。
 
-角色参考采用 V2 的 `content` 图片项及 `role=reference_image`，本地图片经 Base64 data URI 传输。当前每次仅传一张参考图，按国内公开价格该模型每次任务前五张输入图免费；输出仍按既有 H3 Lite 768P 秒数费率预留。费率以实际平台账单为准。[创建视频任务](https://platform.minimax.cn/docs/api-reference/video-generation-v2-create) · [价格](https://platform.minimax.cn/docs/pricing/overview)
+角色参考采用 V2 的 `content` 图片项及 `role=reference_image`，本地图片经 Base64 data URI 传输。首尾帧模式使用 `first_frame`、`last_frame` 或两者，按输入图画幅生成；与参考图模式互斥。当前每次最多传两张图片，按国内公开价格该模型每次任务前五张输入图免费；输出仍按既有 H3 Lite 768P 秒数费率预留。费率以实际平台账单为准。[创建视频任务](https://platform.minimax.cn/docs/api-reference/video-generation-v2-create) · [价格](https://platform.minimax.cn/docs/pricing/overview)

@@ -466,9 +466,30 @@ def audio_total(p, d):
     return total
 
 
+def sound_windows(draft):
+    settings = draft.get("settings", {})
+    if settings.get("generate_audio") is not True:
+        return {}
+    windows = {}
+    cursor = 0
+    for row in settings.get("sound_design", {}).get("shots", []):
+        match = re.fullmatch(r"(\d+)\s*[–-]\s*(\d+)\s*秒", row["window"])
+        if not match:
+            raise Stop("原生音效分镜需要整数秒时间窗")
+        start, end = map(int, match.groups())
+        if start != cursor or not 4 <= end - start <= 15:
+            raise Stop("原生音效分镜时间窗须连续且每镜为 4–15 秒")
+        windows[row["id"]] = end - start
+        cursor = end
+    if list(windows) != [s["id"] for s in draft["shots"]] or cursor != settings.get("target_seconds"):
+        raise Stop("声音时间窗与分镜或目标时长不符")
+    return windows
+
+
 def build_plan(p):
     m, d = confirmed(p)
-    total = audio_total(p, d)
+    windows = sound_windows(d)
+    total = sum(windows.values()) or audio_total(p, d)
     shots = []
     for shot in d["shots"]:
         aid = attempt_id_for(p, "tts", shot["id"])
@@ -480,7 +501,13 @@ def build_plan(p):
             cues = map_cues(shot["narration"], read(subtitle), duration(audio))
         except (AlignmentError, ValueError, KeyError, TypeError) as exc:
             raise Stop(f"字幕需人工核对 {shot['id']}: {exc}") from None
-        parts = plan_segments(duration(audio), cues)
+        if windows:
+            length = windows[shot["id"]]
+            if duration(audio) > length:
+                raise Stop("旁白超过已确认声音时间窗：" + shot["id"])
+            parts = [{"start": 0, "end": length, "seconds": length}]
+        else:
+            parts = plan_segments(duration(audio), cues)
         for i, part in enumerate(parts, 1):
             part["id"] = f"{shot['id']}-{i}"
         shots.append(
@@ -517,8 +544,27 @@ def build_plan(p):
     print(json.dumps(plan, ensure_ascii=False, indent=2))
 
 
+def mix_native_audio(p, shot, clip, seconds):
+    # The confirmed window covers the action and its decay, including space after speech.
+    output = p / "audio" / f"{shot['id']}-mix.wav"
+    temporary = output.with_suffix(".tmp.wav")
+    filters = (
+        f"[0:a]aresample=48000,apad,atrim=duration={seconds},asplit=2[n][key];"
+        f"[1:a]aresample=48000,volume=0.65,apad,atrim=duration={seconds}[fx];"
+        "[fx][key]sidechaincompress=threshold=0.04:ratio=3:attack=12:release=150[duck];"
+        "[n][duck]amix=inputs=2:normalize=0,alimiter=limit=0.93:latency=1[out]"
+    )
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-i", shot["audio"], "-i", clip,
+        "-filter_complex", filters, "-map", "[out]", "-t", str(seconds), str(temporary)
+    ], check=True)
+    os.replace(temporary, output)
+    return str(output)
+
+
 def make_assets(p):
-    m, _ = confirmed(p)
+    m, draft = confirmed(p)
+    windows = sound_windows(draft)
     plan = read(p / "video-plan.json")
     if plan["revision"] != m["confirmed_revision"]:
         raise Stop("视频计划与确认版本不符")
@@ -562,11 +608,10 @@ def make_assets(p):
                         "-y",
                         "-i",
                         str(source),
-                        "-an",
+                        *(["-map", "0:v:0", "-map", "0:a:0", "-c:a", "aac"] if windows else ["-an"]),
                         "-vf",
                         "fps=30",
-                        "-frames:v",
-                        str(frames),
+                        *(["-t", str(frames / 30)] if windows else ["-frames:v", str(frames)]),
                         "-c:v",
                         "libx264",
                         "-preset",
@@ -583,20 +628,23 @@ def make_assets(p):
                 raise Stop("视频片段裁切失败：" + part["id"]) from None
             os.replace(temp, target)
             clips.append(str(target))
+        audio = shot["audio"]
+        if windows:
+            audio = mix_native_audio(p, shot, clips[0], windows[shot["id"]])
         output.append(
             {
                 "id": shot["id"],
-                "audio": shot["audio"],
+                "audio": audio,
                 "clips": clips,
                 "cues": shot["cues"],
             }
         )
-        total += duration(shot["audio"])
+        total += windows[shot["id"]] if windows else duration(shot["audio"])
     atomic(p / "assets.json", {"shots": output})
     print(str(p / "assets.json"))
 
 
-def image_item(ref):
+def image_item(ref, role="reference_image"):
     """Validate confirmed image bytes before creating any paid reservation."""
     if not isinstance(ref, dict):
         raise Stop("参考图设置无效")
@@ -623,11 +671,13 @@ def image_item(ref):
         streams = probe(path)['streams']
         stream = next(s for s in streams if s.get('codec_type') == 'video')
         width, height = stream['width'], stream['height']
+        if role != "reference_image" and abs(width / height - 9 / 16) > 0.001:
+            raise Stop("首尾帧须使用目标画幅 9:16")
         if not (256 <= width <= 5760 and 256 <= height <= 5760 and 0.4 <= width / height <= 2.5):
             raise Stop("角色参考图尺寸或宽高比超出接口限制")
     except (subprocess.SubprocessError, KeyError, StopIteration, ValueError):
         raise Stop("角色参考图无法解码") from None
-    return {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64," + base64.b64encode(data).decode('ascii')}, "role": "reference_image"}
+    return {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64," + base64.b64encode(data).decode('ascii')}, "role": role}
 
 
 def reference_image(draft, shot_id):
@@ -643,12 +693,39 @@ def reference_image(draft, shot_id):
     return image_item(ref) if shot_id in ids else None
 
 
+def add_shot_images(body, draft, shot, part_number, part_count):
+    endpoints = [role for role in ("first_frame", "last_frame") if role in shot]
+    if endpoints:
+        character = draft.get("settings", {}).get("character_reference") or {}
+        if "storyboard" in shot or shot["id"] in character.get("shot_ids", []):
+            raise Stop("同镜首尾帧与场景或角色参考图互斥")
+        for role in endpoints:
+            item = image_item(shot[role], role)
+            if (role == "first_frame" and part_number == 1) or (
+                role == "last_frame" and part_number == part_count
+            ):
+                body["content"].append(item)
+                body["ratio"] = "adaptive"
+        return
+    reference = reference_image(draft, shot["id"])
+    if reference:
+        body["content"][0]["text"] += "。角色外观参考图1，保持面部、头饰、服装与道具一致。"
+        body["content"].append(reference)
+    storyboard = shot.get("storyboard")
+    if draft.get("settings", {}).get("storyboard_required") is True and not storyboard:
+        raise Stop("缺少已确认分镜图：" + shot["id"])
+    if storyboard:
+        body["content"].append(image_item(storyboard))
+        number = len(body["content"]) - 1
+        body["content"][0]["text"] += f"。画面构图和场景参考图{number}，按文字要求呈现动作。"
+
+
 def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
     m, d = confirmed(p)
     shot = next((s for s in d["shots"] if s["id"] == shot_id), None)
     if not shot:
         raise Stop("分镜 ID 不存在")
-    total = audio_total(p, d)
+    total = sum(sound_windows(d).values()) or audio_total(p, d)
     if not 30 <= total <= 60:
         approval = p / "duration-approval.json"
         expected = None
@@ -672,7 +749,10 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
             )
     if not 4 <= seconds <= 15:
         raise Stop("视频请求时长须为 4–15 秒")
+    part_count = 1
     plan_path = p / "video-plan.json"
+    if d.get("settings", {}).get("generate_audio") is True and not plan_path.exists():
+        raise Stop("请先按确认的声音时间窗生成计划")
     if plan_path.exists():
         plan = read(plan_path)
         if plan["revision"] != m["confirmed_revision"]:
@@ -682,6 +762,7 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
             raise Stop("配音发生变化，请重新规划")
         if part_number < 1 or part_number > len(planned["parts"]):
             raise Stop("片段序号不存在")
+        part_count = len(planned["parts"])
         part = planned["parts"][part_number - 1]
         if seconds != part["seconds"]:
             raise Stop("请求时长必须等于计划时长")
@@ -700,19 +781,11 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
         "resolution": "768P",
         "duration": seconds,
         "ratio": "9:16",
-        "generate_audio": False,
+        "generate_audio": d.get("settings", {}).get("generate_audio") is True,
     }
-    reference = reference_image(d, shot_id)
-    if reference:
-        body["content"][0]["text"] += "。角色外观参考图1，保持面部、头饰、服装与道具一致。"
-        body["content"].append(reference)
-    storyboard = shot.get("storyboard")
-    if d.get("settings", {}).get("storyboard_required") is True and not storyboard:
-        raise Stop("缺少已确认分镜图：" + shot_id)
-    if storyboard:
-        body["content"].append(image_item(storyboard))
-        number = len(body["content"]) - 1
-        body["content"][0]["text"] += f"。画面构图和场景参考图{number}，按文字要求呈现动作。"
+    if body["generate_audio"]:
+        body["content"][0]["text"] += "。声音仅有上述动作及环境音效，无人声、无配乐。"
+    add_shot_images(body, d, shot, part_number, part_count)
     old = attempt_for(p, "video", f"{shot_id}-{part_number}")
     if old:
         if not redo:
