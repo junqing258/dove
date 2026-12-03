@@ -72,6 +72,8 @@ def request(config, method, route, body=None):
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=90) as r:
             return json.load(r)
+    except urllib.error.HTTPError as error:
+        raise Stop(f"接口返回 HTTP {error.code}；结果无法确认，保留预留并暂停，不得自动重试") from None
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
         raise Stop("网络请求失败或响应无法确认；保留预留并暂停，不得自动重试") from None
 
@@ -144,6 +146,11 @@ def ensure_settings(p, cfg):
         )
     elif selected != "minimax":
         raise Stop("不支持的音频服务商")
+    else:
+        voice = d.get("settings", {}).get("voice", "male-qn-qingse")
+        if not isinstance(voice, str) or not voice.strip():
+            raise Stop("MiniMax 音色 ID 无效")
+        settings["voice"] = voice
     if path.exists():
         if read(path) != settings:
             raise Stop("确认版本生成设置不一致")
@@ -200,7 +207,7 @@ def cleanup_attempt(p, aid, current_step, fallback_state):
         pass
 
 
-def tts(p, shot_id, cfg):
+def tts(p, shot_id, cfg, retry_unknown=False):
     m, d = confirmed(p)
     shot = next((s for s in d["shots"] if s["id"] == shot_id), None)
     if not shot:
@@ -210,12 +217,16 @@ def tts(p, shot_id, cfg):
         return volcengine_tts(p, shot, m, d)
     if selected != "minimax":
         raise Stop("不支持的音频服务商")
+    snapshot = p / "confirmed" / f"{m['confirmed_revision']}.settings.json"
+    voice = read(snapshot)["voice"] if snapshot.exists() else d.get("settings", {}).get("voice", "male-qn-qingse")
+    if not isinstance(voice, str) or not voice.strip():
+        raise Stop("MiniMax 音色 ID 无效")
     body = {
         "model": "speech-2.8-turbo",
         "text": shot["narration"],
         "stream": False,
         "voice_setting": {
-            "voice_id": "male-qn-qingse",
+            "voice_id": voice,
             "speed": 1,
             "vol": 1,
             "pitch": 0,
@@ -233,7 +244,13 @@ def tts(p, shot_id, cfg):
     }
     old = attempt_for(p, "tts", shot_id)
     if old:
-        raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复付费提交")
+        if not retry_unknown or old['state'] != 'unknown':
+            raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复付费提交")
+        path = p / "unknown-retry-authorization.json"
+        authorization = read(path) if path.exists() else {"attempt_ids": []}
+        if old['id'] not in authorization['attempt_ids']:
+            authorization['attempt_ids'].append(old['id'])
+            atomic(path, authorization)
     # 本稿仅含中文，按 UTF-8 字节数乘二作为保守计费上界。
     if any(
         not (
@@ -257,6 +274,7 @@ def tts(p, shot_id, cfg):
         digest(body),
         ceiling,
         m["confirmed_revision"],
+        retry_of=old['id'] if old else None,
     )
     status(p, "生成中", current_step=f"TTS {shot_id}", attempt_id=aid)
     try:
@@ -766,6 +784,7 @@ def main():
     q = sub.add_parser("tts")
     q.add_argument("task")
     q.add_argument("shot")
+    q.add_argument("--retry-unknown", action="store_true", help="允许对结果未知的配音再提交一次，原预留保留")
     q = sub.add_parser("video")
     q.add_argument("task")
     q.add_argument("shot")
@@ -795,7 +814,7 @@ def main():
         setup(cfg)
         ensure_settings(p, cfg)
         if args.command == "tts":
-            tts(p, args.shot, cfg)
+            tts(p, args.shot, cfg, args.retry_unknown)
         elif args.command == "video":
             video(p, args.shot, args.seconds, cfg, args.part, args.redo)
         elif args.command == "poll":

@@ -18,6 +18,27 @@ class APITests(unittest.TestCase):
         atomic(self.p/'confirmed'/'1.json',{'revision':1,'visual_style':'风格','shots':[{'id':'s1','narration':'测试文字。','prompt':'移动'}]})
         mm.setup(self.cfg)
     def tearDown(self): mm.BATCH=self.old_batch; self.tmp.cleanup()
+    def test_confirmed_minimax_voice_is_used_and_frozen(self):
+        draft=read(self.p/'confirmed'/'1.json')
+        draft['settings']={'voice':'Chinese_radient_storyteller_nv1'}
+        atomic(self.p/'confirmed'/'1.json',draft)
+        mm.ensure_settings(self.p,self.cfg)
+        self.assertEqual(read(self.p/'confirmed'/'1.settings.json')['voice'],'Chinese_radient_storyteller_nv1')
+        resp={'base_resp':{'status_code':0},'data':{'audio':'abcd'},'extra_info':{'usage_characters':4}}
+        with lock(self.p), patch.object(mm,'request',return_value=resp) as req, patch.object(mm,'duration',return_value=1):
+            mm.tts(self.p,'s1',self.cfg)
+        self.assertEqual(req.call_args.args[3]['voice_setting']['voice_id'],'Chinese_radient_storyteller_nv1')
+
+    def test_http_error_shows_status_without_exposing_credentials(self):
+        from urllib.error import HTTPError
+        error=HTTPError('https://api.minimax.cn/v1/t2a_v2',401,'secret-detail',{},None)
+        with patch.object(mm.urllib.request,'build_opener') as opener:
+            opener.return_value.open.side_effect=error
+            with self.assertRaises(mm.Stop) as caught:
+                mm.request(self.cfg,'POST','/v1/t2a_v2',{})
+        self.assertIn('401',str(caught.exception))
+        self.assertNotIn('secret-detail',str(caught.exception))
+        self.assertNotIn(self.cfg['key'],str(caught.exception))
     def test_unknown_tts_never_resubmits(self):
         with lock(self.p), patch.object(mm,'request',side_effect=mm.Stop('timeout')) as call:
             with self.assertRaises(mm.Stop): mm.tts(self.p,'s1',self.cfg)
@@ -25,6 +46,18 @@ class APITests(unittest.TestCase):
             self.assertEqual(call.call_count,1)
         a=next(iter(read(self.p/'budget.json')['attempts'].values()))
         self.assertEqual(a['state'],'unknown'); self.assertGreater(a['reserved'],0)
+    def test_explicit_retry_retains_unknown_reservation_and_does_not_repeat(self):
+        resp={'base_resp':{'status_code':0},'data':{'audio':'abcd'},'extra_info':{'usage_characters':4}}
+        with lock(self.p), patch.object(mm,'request',side_effect=[mm.Stop('timeout'),resp]) as call, patch.object(mm,'duration',return_value=1):
+            with self.assertRaises(mm.Stop): mm.tts(self.p,'s1',self.cfg)
+            mm.tts(self.p,'s1',self.cfg,retry_unknown=True)
+            with self.assertRaises(mm.Stop): mm.tts(self.p,'s1',self.cfg,retry_unknown=True)
+            self.assertEqual(call.call_count,2)
+        attempts=list(read(self.p/'budget.json')['attempts'].values())
+        old=next(a for a in attempts if a['state']=='unknown')
+        new=next(a for a in attempts if a['state']=='settled')
+        self.assertEqual(new['retry_of'],old['id'])
+        self.assertGreater(old['reserved'],0)
     def test_tts_saves_and_settles_and_rejects_duplicate(self):
         resp={'base_resp':{'status_code':0},'data':{'audio':'abcd'},'extra_info':{'usage_characters':4},'trace_id':'trace'}
         with lock(self.p), patch.object(mm,'request',return_value=resp) as call, patch.object(mm,'duration',return_value=3):

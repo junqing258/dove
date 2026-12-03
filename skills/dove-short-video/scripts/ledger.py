@@ -68,7 +68,7 @@ def initialize(batch_dir, site, currency, batch_limit, rates):
 
 
 def reserve(
-    task_dir, batch_dir, task_limit, kind, object_id, fingerprint, upper, revision
+    task_dir, batch_dir, task_limit, kind, object_id, fingerprint, upper, revision, retry_of=None
 ):
     """发送前先预留。若两次账本写入之间崩溃，会留下一处阻塞性的不一致。"""
     if (
@@ -101,13 +101,21 @@ def reserve(
                 raise BudgetError(
                     "task and batch ledgers differ; reconcile before submitting"
                 )
+        retry_path = task_dir / "unknown-retry-authorization.json"
+        authorized = read(retry_path).get("attempt_ids", []) if retry_path.exists() else []
         for aid, attempt in task["attempts"].items():
             if batch["attempts"].get(aid) != attempt:
                 raise BudgetError(
                     "task and batch ledgers differ; reconcile before submitting"
                 )
-            if attempt["state"] in ("reserved", "unknown"):
+            if attempt["state"] == "reserved" or (attempt["state"] == "unknown" and aid not in authorized):
                 raise BudgetError("unresolved paid attempt blocks new submission")
+        if retry_of:
+            old = task["attempts"].get(retry_of, {})
+            if (retry_of not in authorized or old.get("state") != "unknown"
+                or old.get("kind") != kind or old.get("object_id") != object_id
+                or any(a.get("retry_of") == retry_of for a in task["attempts"].values())):
+                raise BudgetError("invalid or already used retry authorization")
         counts = {}
         for existing in task["attempts"].values():
             key = (existing["kind"], existing["object_id"])
@@ -149,6 +157,8 @@ def reserve(
             "state": "reserved",
             "created_at": time.time(),
         }
+        if retry_of:
+            attempt["retry_of"] = retry_of
         # 先写批次账本：中途中断最多只会多保留一笔预留。
         batch["attempts"][aid] = attempt
         atomic(batch_path, batch)
