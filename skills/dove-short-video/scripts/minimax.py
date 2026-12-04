@@ -366,7 +366,7 @@ def volcengine_tts(p, shot, manifest, draft):
     snapshot = p / "confirmed" / f"{manifest['confirmed_revision']}.settings.json"
     frozen = read(snapshot) if snapshot.exists() else {}
     speaker = volcengine.choose_speaker(draft.get("settings", {}), frozen)
-    body = volcengine.payload(shot["narration"], speaker)
+    body = volcengine.payload(shot["narration"], speaker, voice_direction=shot.get("voice_direction"))
     old = attempt_for(p, "tts", shot["id"])
     if old:
         path = p / "revoice-authorization.json"

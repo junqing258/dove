@@ -36,7 +36,7 @@ def choose_speaker(settings, frozen=None):
     return DEFAULT_MALE_SPEAKER if gender == "male" else DEFAULT_SPEAKER
 
 
-def payload(text, speaker=None):
+def payload(text, speaker=None, *, voice_direction=None):
     if speaker is None:
         speaker = DEFAULT_SPEAKER
     if not isinstance(text, str) or not text.strip():
@@ -45,7 +45,7 @@ def payload(text, speaker=None):
         r"[A-Za-z0-9_-]{1,120}", speaker
     ):
         raise VolcengineError("音色 ID 无效")
-    return {
+    body = {
         "req_params": {
             "text": text,
             "speaker": speaker,
@@ -56,6 +56,13 @@ def payload(text, speaker=None):
             },
         }
     }
+    if voice_direction is not None:
+        if not isinstance(voice_direction, str) or not voice_direction.strip():
+            raise VolcengineError("表演指令必须是非空文本")
+        body["req_params"]["additions"] = json.dumps(
+            {"context_texts": [voice_direction.strip()]}, ensure_ascii=False
+        )
+    return body
 
 
 def parse_stream(lines):

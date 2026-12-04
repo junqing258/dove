@@ -400,6 +400,9 @@ def main():
             previous = p / "draft.json"
             if not previous.exists():
                 default_new_video_audio(d)
+                settings = d.get("settings")
+                if isinstance(settings, dict) and settings.get("tts_provider", "minimax") == "minimax":
+                    settings.setdefault("voice", "Chinese_radient_storyteller_nv1")
             elif (read(previous).get("settings") or {}).get("generate_audio") is True:
                 default_new_video_audio(d)
             validate_draft(d)

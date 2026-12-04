@@ -8,7 +8,7 @@
 4. `prepare TASK --assets FILE` 以 ffprobe 测音频，并按累计时间量化帧，生成时间轴；超出 30–60 秒会暂停，明确确认后用 `--accept-duration` 继续。该决定只绑定当前确认版本和音频指纹。素材描述必须包含已确认的全部分镜且顺序相同。每段画面需覆盖对应区间；多个片段按顺序使用。
 5. `render TASK --font FONT` 生成新产出版本的字幕和 MP4，检查轨道、编码、尺寸、帧率、时长并全片解码，成功才更新最近成功路径。指定已安装且可合法使用的中文字体名，人工检查字幕安全区及画面质量。渲染失败不会覆盖旧成片。
 
-MiniMax 首次生成（国内站按量试跑）：使用 `python3 skills/dove-short-video/scripts/minimax.py`：可在草稿 `settings.voice` 中指定 MiniMax 音色（默认 `male-qn-qingse`）；逐镜 `tts TASK SHOT`；执行 `plan TASK` 检查字幕映射和片段计划；按计划逐片段执行 `video TASK SHOT --part N --seconds N`，记录返回的尝试 ID；用 `poll TASK ATTEMPT` 查询并下载；完成后 `assets TASK` 创建素材描述，然后使用上述 prepare 和 render。超出目标时长须明确得到用户继续决定，才可用 `accept-duration TASK` 保存决定。请求失败时不要自动重发：已知视频 ID 用 `poll` 恢复；`recover-tts TASK SHOT` 可恢复已有音频和字幕下载；`reconcile TASK` 保守核对两份账本。无法确认的结果默认保留预留并暂停；若用户明确接受可能重复计费，方可使用 `tts TASK SHOT --retry-unknown` 写入 `unknown-retry-authorization.json` 并再提交一次（原预留保留）。单片段提示词重做时，先保存并确认新版本，执行 `plan TASK`，再使用 `video TASK SHOT --part N --seconds N --redo`；默认每任务最多两次重做，禁止自动重试。若用户明确批准超额视频重做或本地剪辑替换，分别在任务目录写入 `video-redo-authorization.json`（`{"revision": N, "part_ids": ["s01-1"]}`）或 `clip-overrides.json`（`{"<attempt-id>": {"path": "工作区内相对路径", "source_sha256": "...", "output_sha256": "..."}}`）。仅支持国内站及样片预算，其他站点须另行实现和验证。
+MiniMax 首次生成（国内站按量试跑）：使用 `python3 skills/dove-short-video/scripts/minimax.py`：可在草稿 `settings.voice` 中指定 MiniMax 音色（新任务默认 `Chinese_radient_storyteller_nv1`，已有录音沿用确认音色）；逐镜 `tts TASK SHOT`；执行 `plan TASK` 检查字幕映射和片段计划；按计划逐片段执行 `video TASK SHOT --part N --seconds N`，记录返回的尝试 ID；用 `poll TASK ATTEMPT` 查询并下载；完成后 `assets TASK` 创建素材描述，然后使用上述 prepare 和 render。超出目标时长须明确得到用户继续决定，才可用 `accept-duration TASK` 保存决定。请求失败时不要自动重发：已知视频 ID 用 `poll` 恢复；`recover-tts TASK SHOT` 可恢复已有音频和字幕下载；`reconcile TASK` 保守核对两份账本。无法确认的结果默认保留预留并暂停；若用户明确接受可能重复计费，方可使用 `tts TASK SHOT --retry-unknown` 写入 `unknown-retry-authorization.json` 并再提交一次（原预留保留）。单片段提示词重做时，先保存并确认新版本，执行 `plan TASK`，再使用 `video TASK SHOT --part N --seconds N --redo`；默认每任务最多两次重做，禁止自动重试。若用户明确批准超额视频重做或本地剪辑替换，分别在任务目录写入 `video-redo-authorization.json`（`{"revision": N, "part_ids": ["s01-1"]}`）或 `clip-overrides.json`（`{"<attempt-id>": {"path": "工作区内相对路径", "source_sha256": "...", "output_sha256": "..."}}`）。仅支持国内站及样片预算，其他站点须另行实现和验证。
 
 固定素材、iOS/Android 播放、画面质量、响度、精确字幕外接框以及真实账号试跑均需另行验证。
 
@@ -33,6 +33,13 @@ MiniMax 首次生成（国内站按量试跑）：使用 `python3 skills/dove-sh
 3. 在草稿中保存声音规划并让用户与分镜一起确认，至少包含角色及其音色、逐镜对白和音效清单；变更台词、角色声音或全片声音风格时保存新版并重新展示确认。单旁白搭配原生音效时，确认稿须设置 settings.generate_audio=true、整数 target_seconds 及 sound_design.shots；每镜填写 id 和连续的整数秒 window（如“0–10 秒”）。每镜 4–15 秒，旁白须在镜内结束。
 4. MiniMax H3 接口的 `generate_audio=true` 可请求有声音视频；参考 [官方视频生成文档](https://platform.minimax.cn/docs/guides/video-generation)。启用后，`minimax.py` 按确认的镜头窗口生成计划并预留视频费用，`assets` 同步裁切画面与原生音轨，将原生声音在旁白出现时压低并生成逐镜混音 WAV，再由 `dove.py` 合成。素材缺少原生音轨时裁切失败。显式设置 generate_audio=false 可制作纯旁白视频。新任务未指定时间窗时 init 会平分目标时长，未指定目标时长时按每镜 6 秒起草。优先依据动作和台词长度设计时间窗。制作多轨成片前还须验证逐角色配音、独立音效素材、时间轴、字幕和预算记录。不得将单旁白渲染标记为完成已确认的声音需求；缺少实现时保留草稿并报告具体缺口。
 5. 能够实现多轨后，以每条声音的实际素材长度建立时间轴，校对对白与字幕，将音效对齐画面动作；旁白、对白、音效和音乐分轨混音，避免台词被遮盖。逐段听完整成片，检查声音衔接、音量、失真、空白、同步和字幕可读性，并报告无法修正的偏差。旁白时长不再单独代表镜头时长；新时间轴须覆盖完整对白与画面，超出目标时长仍遵守当前版本的继续决定规则。
+
+### 角色对白的语气与情绪
+
+1. 把情绪写成演员能执行的指令：角色此刻为什么这样说、哪个词要强调、在哪里停顿、句尾怎样收。以悟空的「好，你们吃席去。」为例，用户要「气愤里带点嘲笑」，可写「被漏请，心里窝着火。把‘好’咬短，停一拍；重读‘你们’，带点讥笑，最后一个‘去’冷冷收住。」角色、台词和音色沿用选定版本。
+2. 使用支持指令的火山 2.0 音色时，在角色独立配音分镜的 `voice_direction` 填写上述指令，`narration` 只填实际朗读的台词。脚本把指令传入 `req_params.additions` 的 `context_texts`。悟空使用 `zh_male_sunwukong_uranus_bigtts`。其他提供方或音色按其实际接口核对支持情况。
+3. 用户只调整一句时，先重录这句，提供无配乐、无音高处理的模型原声。差异难辨时，用同一句、相近响度的前后干声连续试听，重点听指定的重音、句尾和情绪。请求成功只能确认合成完成；停顿时长只能说明节奏。若试听仍接近平读，就如实说明。另做音高或力度处理的版本须标明「后期强调版」，并保留模型原声供对比。
+4. 将用户选定的录音原速整句放回画面。对白出现时适度降低配乐，必要时轻收遮住字音的环境声，保留关键动作声。按实际停顿排字幕，例如让「好」先出现，等悟空接话时再显示「你们吃席去」。回放最终混音，检查首尾、接话和重音是否仍能听清。
 
 ### 剧情片分轨混音
 
