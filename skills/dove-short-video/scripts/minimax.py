@@ -656,6 +656,74 @@ def mix_native_audio(p, shot, clip, seconds):
     return str(output)
 
 
+def resolve_clip_override(task_dir, part, source, entry, revision):
+    """校验本地修正片段并返回路径。
+
+    路径必须位于 clips/overrides/，双端 SHA-256 一致，画幅为 9:16
+    且分辨率不低于原件。确认版本变化时，只有登记了与当前计划一致
+    的时间窗才允许沿用；否则须重新登记。
+    """
+    pid = part["id"]
+    if not isinstance(entry, dict):
+        raise Stop("本地修正片段记录无效：" + pid)
+    raw_path = entry.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise Stop("本地修正片段路径无效：" + pid)
+    corrected_path = Path(raw_path)
+    corrected = (
+        corrected_path if corrected_path.is_absolute() else ROOT / corrected_path
+    ).resolve()
+    override_dir = (task_dir / "clips" / "overrides").resolve()
+    if not corrected.is_relative_to(override_dir) or not corrected.is_file():
+        raise Stop("本地修正片段必须位于 clips/overrides/：" + pid)
+    source_sha = entry.get("source_sha256")
+    output_sha = entry.get("output_sha256")
+    if (
+        not isinstance(source_sha, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", source_sha)
+        or not isinstance(output_sha, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", output_sha)
+    ):
+        raise Stop("本地修正片段 SHA-256 记录无效：" + pid)
+    if fingerprint(source) != source_sha:
+        raise Stop("本地修正片段与原件记录不符：" + pid)
+    if fingerprint(corrected) != output_sha:
+        raise Stop("本地修正片段与记录不符：" + pid)
+    signed = entry.get("confirmed_revision")
+    if type(signed) is not int or signed < 1:
+        raise Stop("本地修正片段缺少有效的 confirmed_revision：" + pid)
+    if signed != revision:
+        window = entry.get("window")
+        expected = (part["start"], part["end"])
+        if (
+            not isinstance(window, (list, tuple))
+            or len(window) != 2
+            or any(type(value) not in (int, float) for value in window)
+            or abs(float(window[0]) - float(expected[0])) > 1e-6
+            or abs(float(window[1]) - float(expected[1])) > 1e-6
+        ):
+            raise Stop("确认版本已变化，请重新登记本地修正片段：" + pid)
+    media = probe(corrected)
+    video = next(
+        (s for s in media.get("streams", []) if s.get("codec_type") == "video"), None
+    )
+    if not video or not video.get("width") or not video.get("height"):
+        raise Stop("本地修正片段缺少视频流：" + pid)
+    width, height = int(video["width"]), int(video["height"])
+    if abs(width / height - 9 / 16) > (9 / 16) * 0.01:
+        raise Stop("本地修正片段画幅必须为 9:16：" + pid)
+    original = next(
+        (s for s in probe(source).get("streams", []) if s.get("codec_type") == "video"),
+        None,
+    )
+    if original and (
+        width < int(original.get("width", 0))
+        or height < int(original.get("height", 0))
+    ):
+        raise Stop("本地修正片段分辨率不得低于原件：" + pid)
+    return corrected
+
+
 def make_assets(p):
     m, draft = confirmed(p)
     windows = sound_windows(draft)
@@ -667,6 +735,8 @@ def make_assets(p):
     total_window = 0.0
     overrides_path = p / "clip-overrides.json"
     overrides = read(overrides_path) if overrides_path.exists() else {}
+    if not isinstance(overrides, dict):
+        raise Stop("clip-overrides.json 必须是对象")
     for shot in plan["shots"]:
         if fingerprint(shot["audio"]) != shot["audio_sha256"]:
             raise Stop("配音发生变化，请重新规划")
@@ -688,24 +758,10 @@ def make_assets(p):
             if not source.exists():
                 raise Stop("视频片段文件缺失：" + part["id"])
             override = overrides.get(attempt["id"])
-            if override:
-                raw_override = override.get("path")
-                if not isinstance(raw_override, str) or not raw_override.strip():
-                    raise Stop("本地修正片段路径无效：" + part["id"])
-                corrected_path = Path(raw_override)
-                corrected = (
-                    corrected_path
-                    if corrected_path.is_absolute()
-                    else ROOT / corrected_path
-                ).resolve()
-                if not corrected.is_relative_to(ROOT.resolve()) or not corrected.is_file():
-                    raise Stop("本地修正片段必须在工作区内：" + part["id"])
-                if (
-                    fingerprint(source) != override.get("source_sha256")
-                    or fingerprint(corrected) != override.get("output_sha256")
-                ):
-                    raise Stop("本地修正片段与记录不符：" + part["id"])
-                source = corrected
+            if override is not None:
+                source = resolve_clip_override(
+                    p, part, source, override, m["confirmed_revision"]
+                )
             if windows:
                 media = probe(source)
                 if not any(s.get("codec_type") == "audio" for s in media.get("streams", [])):
@@ -724,6 +780,8 @@ def make_assets(p):
                     remaining_shot_frames -= frames
             if frames <= 0:
                 raise Stop("视频片段小于一帧")
+            if override is not None and round(duration(source) * 30) < frames:
+                raise Stop("本地修正片段短于计划窗口：" + part["id"])
             target = p / "clips" / f"{attempt['id']}-trim.mp4"
             temp = p / "clips" / f".{attempt['id']}-trim.tmp.mp4"
             try:

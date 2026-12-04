@@ -299,6 +299,89 @@ def write_pcm_wave(path, pcm):
         f.writeframes(pcm)
 
 
+LOUDNORM_TARGET = "loudnorm=I=-15:TP=-2:LRA=11"
+LOUDNORM_MIN_SECONDS = 0.4  # EBU R128 积分窗；更短素材不做第一遍测量。
+
+
+def _run_audio(cmd):
+    """运行音频命令并返回 stderr 文本；loudnorm 的 JSON 报告写在 stderr。"""
+    result = subprocess.run(cmd, capture_output=True)
+    if result.returncode:
+        raise subprocess.CalledProcessError(
+            result.returncode, cmd, result.stdout, result.stderr
+        )
+    return result.stderr.decode("utf-8", "replace")
+
+
+def loudnorm_report(stderr):
+    """从 stderr 末尾解析 loudnorm 的 print_format=json 报告。"""
+    start, end = stderr.rfind("{"), stderr.rfind("}")
+    if start < 0 or end < start:
+        return None
+    try:
+        data = json.loads(stderr[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def loudnorm_measure(source, source_frames):
+    """第一遍测量；静音、极短或异常测量值返回 None，调用方回退单遍。
+
+    返回可直接传给第二遍的 measured_* / offset 参数。
+    """
+    if source_frames < AUDIO_RATE * LOUDNORM_MIN_SECONDS:
+        return None
+    stderr = _run_audio(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            str(source),
+            "-af",
+            LOUDNORM_TARGET + ":print_format=json",
+            "-f",
+            "null",
+            "-",
+        ]
+    )
+    report = loudnorm_report(stderr)
+    if not report:
+        return None
+    try:
+        values = {
+            key: float(report[key])
+            for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
+    # -inf（静音）、0 或越界的测量值不能可靠地用于两遍线性归一化。
+    if not all(math.isfinite(value) for value in values.values()):
+        return None
+    if (
+        values["input_i"] <= -70
+        or values["input_i"] >= -0.1
+        or values["input_thresh"] >= -0.1
+    ):
+        return None
+    return {
+        "measured_I": values["input_i"],
+        "measured_TP": values["input_tp"],
+        "measured_LRA": values["input_lra"],
+        "measured_thresh": values["input_thresh"],
+        "offset": values["target_offset"],
+    }
+
+
+def loudnorm_second_pass(measure):
+    """第二遍显式带回第一遍测量值；线性不可行时滤镜会自行回退 dynamic。"""
+    params = ":".join(
+        f"{key}={value:.2f}" for key, value in measure.items()
+    )
+    return f"{LOUDNORM_TARGET}:{params}:linear=true:print_format=json"
+
+
 def create_narration(rows, output):
     """归一化拼接后的 PCM；采样数不一致时直接报错，不做裁剪。"""
     source = output.parent / "narration-source.wav"
@@ -311,16 +394,18 @@ def create_narration(rows, output):
         parts.append(pcm)
     source_frames = sum(len(part) // AUDIO_BYTES_PER_FRAME for part in parts)
     write_pcm_wave(source, b"".join(parts))
-    run(
+    measure = loudnorm_measure(source, source_frames)
+    loudnorm = loudnorm_second_pass(measure) if measure else LOUDNORM_TARGET + ":print_format=json"
+    stderr = _run_audio(
         [
             "ffmpeg",
-            "-v",
-            "error",
+            "-hide_banner",
+            "-nostats",
             "-y",
             "-i",
             str(source),
             "-af",
-            "loudnorm=I=-15:TP=-2:LRA=11,aresample=48000,asetpts=N/SR/TB",
+            loudnorm + ",aresample=48000,asetpts=N/SR/TB",
             "-ar",
             str(AUDIO_RATE),
             "-ac",
@@ -330,10 +415,42 @@ def create_narration(rows, output):
             str(output),
         ]
     )
+    report = loudnorm_report(stderr) or {}
+    mode = report.get("normalization_type")
+    if measure and mode and mode != "linear":
+        print(f"提示：loudnorm 第二遍回退为 {mode} 模式", file=sys.stderr)
     output_pcm = decode_pcm(output)
     if len(output_pcm) // AUDIO_BYTES_PER_FRAME != source_frames:
         fail("audio processing changed the narration sample count")
     return source_frames
+
+
+def preview_grid(video, output):
+    """best-effort 联系表：均匀抽 6 帧缩放后拼成 1080×1280。"""
+    seconds = duration(video)
+    rate = min(FPS, 6.0 / seconds)  # 短视频不放大帧率，由 tile 补空位。
+    temporary = output.with_name("." + output.stem + ".tmp" + output.suffix)
+    try:
+        run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(video),
+                "-vf",
+                f"fps={rate:.6f},scale=360:640,tile=3x2:nb_frames=6:margin=0:padding=0",
+                "-frames:v",
+                "1",
+                str(temporary),
+            ]
+        )
+        os.replace(temporary, output)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return output
 
 
 def fingerprint(path):
@@ -728,6 +845,11 @@ def main():
                 },
             )
             atomic(manifest_path, m)
+            # 联系表仅用于视觉抽检；失败只记录警告，不影响已成功的母版。
+            try:
+                preview_grid(out / "final.mp4", out / "preview-grid.png")
+            except Exception as e:  # noqa: BLE001 - best effort, must not fail render
+                print("警告：联系表生成失败：" + str(e), file=sys.stderr)
         print(json.dumps(m, ensure_ascii=False, indent=2))
 
 
