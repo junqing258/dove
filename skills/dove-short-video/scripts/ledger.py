@@ -117,10 +117,13 @@ def reserve(
                 or any(a.get("retry_of") == retry_of for a in task["attempts"].values())):
                 raise BudgetError("invalid or already used retry authorization")
         counts = {}
+        unauth_counts = {}
         for existing in task["attempts"].values():
             key = (existing["kind"], existing["object_id"])
             counts[key] = counts.get(key, 0) + 1
-        redo_count = sum(max(0, n - 1) for n in counts.values())
+            if not existing.get("authorized_redo"):
+                unauth_counts[key] = unauth_counts.get(key, 0) + 1
+        redo_count = sum(max(0, n - 1) for n in unauth_counts.values())
         revoice_file = task_dir / "revoice-authorization.json"
         authorization = read(revoice_file) if revoice_file.exists() else {}
         voice_replacement = (
@@ -140,8 +143,12 @@ def reserve(
             kind == "video"
             and video_authorization.get("revision") == revision
             and object_id in video_authorization.get("part_ids", [])
-            and not any(a["kind"] == kind and a["object_id"] == object_id
-                        and a["revision"] == revision for a in task["attempts"].values())
+            and not any(
+                a["kind"] == kind
+                and a["object_id"] == object_id
+                and a["revision"] == revision
+                for a in task["attempts"].values()
+            )
         )
         if (
             counts.get((kind, object_id), 0)
@@ -169,6 +176,10 @@ def reserve(
         }
         if retry_of:
             attempt["retry_of"] = retry_of
+        if counts.get((kind, object_id), 0) and (
+            voice_replacement or authorized_video_redo
+        ):
+            attempt["authorized_redo"] = True
         # 先写批次账本：中途中断最多只会多保留一笔预留。
         batch["attempts"][aid] = attempt
         atomic(batch_path, batch)
@@ -254,6 +265,8 @@ def reconcile(task_dir, batch_dir, task_limit):
                     "revision",
                     "reserved",
                     "created_at",
+                    "retry_of",
+                    "authorized_redo",
                 ):
                     if left.get(field) != right.get(field):
                         raise BudgetError(

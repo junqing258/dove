@@ -18,8 +18,19 @@ import urllib.request
 from pathlib import Path
 
 import volcengine
-from config import load_config, load_volcengine_config
-from dove import atomic, duration, fingerprint, lock, probe, read, task_path
+from config import load_config, load_minimax_base, load_volcengine_config
+from dove import (
+    AUDIO_BYTES_PER_FRAME,
+    AUDIO_RATE,
+    atomic,
+    decode_pcm,
+    duration,
+    fingerprint,
+    lock,
+    probe,
+    read,
+    task_path,
+)
 from ledger import BudgetError, initialize, reconcile, reserve, update
 from timeline import AlignmentError, map_cues, plan_segments
 
@@ -28,6 +39,8 @@ BATCH = ROOT / "outputs" / "batches" / "mvp-pilot-cn"
 RATES = {"tts_character": 200, "h3_lite_second": 260000, "h3_second": 500000}
 TASK_LIMIT = 35000000
 BATCH_LIMIT = 280000000
+MAX_DOWNLOAD = 200 * 1024 * 1024
+EXTRA_ALLOWED_PUNCT = set("“”‘’—–…·〈〉《》「」『』【】〔〕")
 
 
 class Stop(ValueError):
@@ -37,6 +50,19 @@ class Stop(ValueError):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *_args, **_kwargs):
         return None
+
+
+class HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+        ):
+            raise Stop("下载跳转不是有效的 HTTPS 地址")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def binary_atomic(path, content):
@@ -89,12 +115,19 @@ def download(url):
     ):
         raise Stop("服务返回的下载地址不是有效的 HTTPS 地址")
     try:
-        with urllib.request.urlopen(url, timeout=90) as r:
+        with urllib.request.build_opener(HttpsOnlyRedirect()).open(
+            url, timeout=90
+        ) as r:
             if urllib.parse.urlsplit(r.geturl()).scheme != "https":
                 raise Stop("下载跳转不是 HTTPS")
-            return r.read(200 * 1024 * 1024 + 1)
+            data = r.read(MAX_DOWNLOAD + 1)
+    except Stop:
+        raise
     except (urllib.error.URLError, TimeoutError, OSError):
         raise Stop("素材下载失败；保留已有结果，稍后可重新下载") from None
+    if len(data) > MAX_DOWNLOAD:
+        raise Stop("下载文件超过 200 MB 上限")
+    return data
 
 
 def setup(config):
@@ -252,13 +285,14 @@ def tts(p, shot_id, cfg, retry_unknown=False):
         if old['id'] not in authorization['attempt_ids']:
             authorization['attempt_ids'].append(old['id'])
             atomic(path, authorization)
-    # 本稿仅含中文，按 UTF-8 字节数乘二作为保守计费上界。
+    # 本稿仅含中文与常见标点，按 UTF-8 字节数乘二作为保守计费上界。
     if any(
         not (
             ord(c) < 128
             or "\u3000" <= c <= "\u303f"
             or "\u4e00" <= c <= "\u9fff"
             or "\uff00" <= c <= "\uffef"
+            or c in EXTRA_ALLOWED_PUNCT
         )
         for c in shot["narration"]
     ):
@@ -309,8 +343,6 @@ def tts(p, shot_id, cfg, retry_unknown=False):
         update(p, BATCH, aid, state="settled", actual=usage * RATES["tts_character"])
         if subtitle:
             sub = download(subtitle)
-            if len(sub) > 200 * 1024 * 1024:
-                raise Stop("字幕文件过大")
             binary_atomic(p / "audio" / f"{aid}.subtitle", sub)
         status(p, "生成中", current_step=f"TTS {shot_id} 完成")
         print(
@@ -441,8 +473,6 @@ def recover_tts(p, shot_id):
         if not meta.get("subtitle_url"):
             raise Stop("未保存字幕地址，需人工处理")
         sub = download(meta["subtitle_url"])
-        if len(sub) > 200 * 1024 * 1024:
-            raise Stop("字幕文件过大")
         binary_atomic(subtitle_path, sub)
     status(p, "生成中", current_step=f"已恢复配音 {shot_id}")
     print(
@@ -467,29 +497,63 @@ def audio_total(p, d):
 
 
 def sound_windows(draft):
-    settings = draft.get("settings", {})
+    settings = draft.get("settings")
+    if settings is None:
+        return {}
+    if not isinstance(settings, dict):
+        raise Stop("草稿 settings 格式无效")
     if settings.get("generate_audio") is not True:
         return {}
+    sd = settings.get("sound_design")
+    if not isinstance(sd, dict) or not isinstance(sd.get("shots"), list):
+        raise Stop("原生音效需要 settings.sound_design.shots")
+    target_seconds = settings.get("target_seconds")
+    if type(target_seconds) is not int or target_seconds <= 0:
+        raise Stop("原生音效需要正整数 target_seconds")
     windows = {}
     cursor = 0
-    for row in settings.get("sound_design", {}).get("shots", []):
+    for row in sd["shots"]:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("id"), str)
+            or not isinstance(row.get("window"), str)
+        ):
+            raise Stop("原生音效分镜时间窗格式无效")
+        sid = row["id"]
+        if sid in windows:
+            raise Stop("声音时间窗包含重复分镜 ID：" + sid)
         match = re.fullmatch(r"(\d+)\s*[–-]\s*(\d+)\s*秒", row["window"])
         if not match:
             raise Stop("原生音效分镜需要整数秒时间窗")
         start, end = map(int, match.groups())
         if start != cursor or not 4 <= end - start <= 15:
             raise Stop("原生音效分镜时间窗须连续且每镜为 4–15 秒")
-        windows[row["id"]] = end - start
+        windows[sid] = end - start
         cursor = end
-    if list(windows) != [s["id"] for s in draft["shots"]] or cursor != settings.get("target_seconds"):
+    if list(windows) != [s["id"] for s in draft["shots"]] or cursor != target_seconds:
         raise Stop("声音时间窗与分镜或目标时长不符")
     return windows
+
+
+def duration_approval_payload(p, m, d, windows):
+    hashes = {
+        s["id"]: fingerprint(
+            p / "audio" / f"{attempt_id_for(p, 'tts', s['id'])}.mp3"
+        )
+        for s in d["shots"]
+    }
+    payload = {"revision": m["confirmed_revision"], "audio_sha256": hashes}
+    if windows:
+        payload["sound_windows"] = windows
+    return payload
 
 
 def build_plan(p):
     m, d = confirmed(p)
     windows = sound_windows(d)
-    total = sum(windows.values()) or audio_total(p, d)
+    # 始终先校验全部分镜配音已完成，避免原生音效模式下短路跳过状态检查。
+    narration_total = audio_total(p, d)
+    total = sum(windows.values()) if windows else narration_total
     shots = []
     for shot in d["shots"]:
         aid = attempt_id_for(p, "tts", shot["id"])
@@ -545,7 +609,7 @@ def build_plan(p):
 
 
 def mix_native_audio(p, shot, clip, seconds):
-    # The confirmed window covers the action and its decay, including space after speech.
+    # 已确认时间窗覆盖画面动作及尾音，包括旁白结束后的留白。
     output = p / "audio" / f"{shot['id']}-mix.wav"
     temporary = output.with_suffix(".tmp.wav")
     filters = (
@@ -554,11 +618,41 @@ def mix_native_audio(p, shot, clip, seconds):
         "[fx][key]sidechaincompress=threshold=0.04:ratio=3:attack=12:release=150[duck];"
         "[n][duck]amix=inputs=2:normalize=0,alimiter=limit=0.93:latency=1[out]"
     )
-    subprocess.run([
-        "ffmpeg", "-v", "error", "-y", "-i", shot["audio"], "-i", clip,
-        "-filter_complex", filters, "-map", "[out]", "-t", str(seconds), str(temporary)
-    ], check=True)
-    os.replace(temporary, output)
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                shot["audio"],
+                "-i",
+                str(clip),
+                "-filter_complex",
+                filters,
+                "-map",
+                "[out]",
+                "-ar",
+                str(AUDIO_RATE),
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                "-t",
+                str(seconds),
+                str(temporary),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        os.replace(temporary, output)
+    except subprocess.CalledProcessError:
+        raise Stop("原生音效混音失败：" + shot["id"]) from None
+    finally:
+        if temporary.exists():
+            temporary.unlink()
     return str(output)
 
 
@@ -569,32 +663,65 @@ def make_assets(p):
     if plan["revision"] != m["confirmed_revision"]:
         raise Stop("视频计划与确认版本不符")
     output = []
-    total = 0.0
+    total_samples = 0
+    total_window = 0.0
+    overrides_path = p / "clip-overrides.json"
+    overrides = read(overrides_path) if overrides_path.exists() else {}
     for shot in plan["shots"]:
         if fingerprint(shot["audio"]) != shot["audio_sha256"]:
             raise Stop("配音发生变化，请重新规划")
+        if windows and len(shot["parts"]) != 1:
+            raise Stop("原生音效分镜仅支持单片段：" + shot["id"])
+        if not windows:
+            shot_samples = len(decode_pcm(shot["audio"])) // AUDIO_BYTES_PER_FRAME
+            shot_start_frame = round(total_samples * 30 / AUDIO_RATE)
+            shot_end_frame = round((total_samples + shot_samples) * 30 / AUDIO_RATE)
+            shot_base_sec = total_samples / AUDIO_RATE
         clips = []
-        for part in shot["parts"]:
+        native_source = None
+        remaining_shot_frames = None if windows else (shot_end_frame - shot_start_frame)
+        for idx, part in enumerate(shot["parts"]):
             attempt = attempt_for(p, "video", part["id"])
             if not attempt or attempt["state"] != "settled":
                 raise Stop("视频片段尚未完成：" + part["id"])
             source = p / "clips" / f"{attempt['id']}.mp4"
             if not source.exists():
                 raise Stop("视频片段文件缺失：" + part["id"])
-            overrides_path = p / "clip-overrides.json"
-            overrides = read(overrides_path) if overrides_path.exists() else {}
             override = overrides.get(attempt["id"])
             if override:
-                corrected = Path(override["path"])
+                raw_override = override.get("path")
+                if not isinstance(raw_override, str) or not raw_override.strip():
+                    raise Stop("本地修正片段路径无效：" + part["id"])
+                corrected_path = Path(raw_override)
+                corrected = (
+                    corrected_path
+                    if corrected_path.is_absolute()
+                    else ROOT / corrected_path
+                ).resolve()
+                if not corrected.is_relative_to(ROOT.resolve()) or not corrected.is_file():
+                    raise Stop("本地修正片段必须在工作区内：" + part["id"])
                 if (
-                    fingerprint(source) != override["source_sha256"]
-                    or fingerprint(corrected) != override["output_sha256"]
+                    fingerprint(source) != override.get("source_sha256")
+                    or fingerprint(corrected) != override.get("output_sha256")
                 ):
                     raise Stop("本地修正片段与记录不符：" + part["id"])
                 source = corrected
-            frames = round((total + part["end"]) * 30) - round(
-                (total + part["start"]) * 30
-            )
+            if windows:
+                media = probe(source)
+                if not any(s.get("codec_type") == "audio" for s in media.get("streams", [])):
+                    raise Stop("原生音效视频缺少音轨：" + part["id"])
+                frames = round((total_window + part["end"]) * 30) - round(
+                    (total_window + part["start"]) * 30
+                )
+                native_source = source
+            else:
+                if idx == len(shot["parts"]) - 1:
+                    frames = remaining_shot_frames
+                else:
+                    frames = round((shot_base_sec + part["end"]) * 30) - round(
+                        (shot_base_sec + part["start"]) * 30
+                    )
+                    remaining_shot_frames -= frames
             if frames <= 0:
                 raise Stop("视频片段小于一帧")
             target = p / "clips" / f"{attempt['id']}-trim.mp4"
@@ -611,7 +738,8 @@ def make_assets(p):
                         *(["-map", "0:v:0", "-map", "0:a:0", "-c:a", "aac"] if windows else ["-an"]),
                         "-vf",
                         "fps=30",
-                        *(["-t", str(frames / 30)] if windows else ["-frames:v", str(frames)]),
+                        "-frames:v",
+                        str(frames),
                         "-c:v",
                         "libx264",
                         "-preset",
@@ -624,13 +752,19 @@ def make_assets(p):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                 )
+                os.replace(temp, target)
             except subprocess.CalledProcessError:
                 raise Stop("视频片段裁切失败：" + part["id"]) from None
-            os.replace(temp, target)
+            finally:
+                if temp.exists():
+                    temp.unlink()
             clips.append(str(target))
         audio = shot["audio"]
         if windows:
-            audio = mix_native_audio(p, shot, clips[0], windows[shot["id"]])
+            audio = mix_native_audio(p, shot, native_source, windows[shot["id"]])
+            total_window += windows[shot["id"]]
+        else:
+            total_samples += shot_samples
         output.append(
             {
                 "id": shot["id"],
@@ -639,45 +773,66 @@ def make_assets(p):
                 "cues": shot["cues"],
             }
         )
-        total += windows[shot["id"]] if windows else duration(shot["audio"])
     atomic(p / "assets.json", {"shots": output})
     print(str(p / "assets.json"))
 
 
-def image_item(ref, role="reference_image"):
+def image_item(ref, role="reference_image", label=None):
     """Validate confirmed image bytes before creating any paid reservation."""
+    names = {
+        "reference_image": "角色参考图",
+        "first_frame": "首帧图",
+        "last_frame": "尾帧图",
+    }
+    name = label or names.get(role, "参考图")
     if not isinstance(ref, dict):
-        raise Stop("参考图设置无效")
+        raise Stop(f"{name}设置无效")
     path_value, expected = ref.get("path"), ref.get("sha256")
-    if not isinstance(path_value, str) or not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
-        raise Stop("角色参考图路径或摘要无效")
+    if (
+        not isinstance(path_value, str)
+        or not isinstance(expected, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", expected)
+    ):
+        raise Stop(f"{name}路径或摘要无效")
     path = (ROOT / path_value).resolve()
     if not path.is_relative_to(ROOT.resolve()) or not path.is_file():
-        raise Stop("角色参考图必须是工作区内的文件")
+        raise Stop(f"{name}必须是工作区内的文件")
     if path.stat().st_size > 30_000_000:
-        raise Stop("角色参考图超过 30 MB")
+        raise Stop(f"{name}超过 30 MB")
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != expected:
-        raise Stop("角色参考图已变更，请重新确认草稿")
-    if data.startswith(b'\x89PNG\r\n\x1a\n'):
-        mime = 'png'
-    elif data.startswith(b'\xff\xd8\xff'):
-        mime = 'jpeg'
-    elif data.startswith(b'RIFF') and data[8:12] == b'WEBP':
-        mime = 'webp'
+        raise Stop(f"{name}已变更，请重新确认草稿")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        mime = "jpeg"
+    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        mime = "webp"
     else:
-        raise Stop("角色参考图须为 PNG、JPEG 或 WebP")
+        raise Stop(f"{name}须为 PNG、JPEG 或 WebP")
     try:
-        streams = probe(path)['streams']
-        stream = next(s for s in streams if s.get('codec_type') == 'video')
-        width, height = stream['width'], stream['height']
-        if role != "reference_image" and abs(width / height - 9 / 16) > 0.001:
-            raise Stop("首尾帧须使用目标画幅 9:16")
-        if not (256 <= width <= 5760 and 256 <= height <= 5760 and 0.4 <= width / height <= 2.5):
-            raise Stop("角色参考图尺寸或宽高比超出接口限制")
-    except (subprocess.SubprocessError, KeyError, StopIteration, ValueError):
-        raise Stop("角色参考图无法解码") from None
-    return {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64," + base64.b64encode(data).decode('ascii')}, "role": role}
+        streams = probe(path)["streams"]
+        stream = next(s for s in streams if s.get("codec_type") == "video")
+        width, height = stream["width"], stream["height"]
+        if not height:
+            raise ValueError
+    except (subprocess.SubprocessError, KeyError, StopIteration, ValueError, ZeroDivisionError):
+        raise Stop(f"{name}无法解码") from None
+    if role != "reference_image" and abs(width / height - 9 / 16) > 0.02:
+        raise Stop(f"{name}须使用目标画幅 9:16")
+    if not (
+        256 <= width <= 5760
+        and 256 <= height <= 5760
+        and 0.4 <= width / height <= 2.5
+    ):
+        raise Stop(f"{name}尺寸或宽高比超出接口限制")
+    return {
+        "type": "image_url",
+        "image_url": {
+            "url": f"data:image/{mime};base64," + base64.b64encode(data).decode("ascii")
+        },
+        "role": role,
+    }
 
 
 def reference_image(draft, shot_id):
@@ -688,16 +843,29 @@ def reference_image(draft, shot_id):
         raise Stop("角色参考图设置无效")
     ids = ref["shot_ids"]
     valid_ids = {shot["id"] for shot in draft["shots"]}
-    if not ids or any(not isinstance(x, str) or x not in valid_ids for x in ids) or len(ids) != len(set(ids)):
+    if (
+        not ids
+        or any(not isinstance(x, str) or x not in valid_ids for x in ids)
+        or len(ids) != len(set(ids))
+    ):
         raise Stop("角色参考图分镜列表无效")
     return image_item(ref) if shot_id in ids else None
 
 
 def add_shot_images(body, draft, shot, part_number, part_count):
-    endpoints = [role for role in ("first_frame", "last_frame") if role in shot]
+    endpoints = [
+        role
+        for role in ("first_frame", "last_frame")
+        if role in shot and shot[role] is not None
+    ]
     if endpoints:
-        character = draft.get("settings", {}).get("character_reference") or {}
-        if "storyboard" in shot or shot["id"] in character.get("shot_ids", []):
+        character = draft.get("settings", {}).get("character_reference")
+        if character is not None and not isinstance(character, dict):
+            raise Stop("角色参考图设置无效")
+        char_ids = (character or {}).get("shot_ids") or []
+        if not isinstance(char_ids, list):
+            raise Stop("角色参考图分镜列表无效")
+        if ("storyboard" in shot and shot["storyboard"] is not None) or shot["id"] in char_ids:
             raise Stop("同镜首尾帧与场景或角色参考图互斥")
         for role in endpoints:
             item = image_item(shot[role], role)
@@ -715,7 +883,7 @@ def add_shot_images(body, draft, shot, part_number, part_count):
     if draft.get("settings", {}).get("storyboard_required") is True and not storyboard:
         raise Stop("缺少已确认分镜图：" + shot["id"])
     if storyboard:
-        body["content"].append(image_item(storyboard))
+        body["content"].append(image_item(storyboard, "reference_image", label="分镜图"))
         number = len(body["content"]) - 1
         body["content"][0]["text"] += f"。画面构图和场景参考图{number}，按文字要求呈现动作。"
 
@@ -725,18 +893,14 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
     shot = next((s for s in d["shots"] if s["id"] == shot_id), None)
     if not shot:
         raise Stop("分镜 ID 不存在")
-    total = sum(sound_windows(d).values()) or audio_total(p, d)
+    windows = sound_windows(d)
+    narration_total = audio_total(p, d)
+    total = sum(windows.values()) if windows else narration_total
     if not 30 <= total <= 60:
         approval = p / "duration-approval.json"
-        expected = None
-        if approval.exists():
-            hashes = {
-                s["id"]: fingerprint(
-                    p / "audio" / f"{attempt_id_for(p, 'tts', s['id'])}.mp3"
-                )
-                for s in d["shots"]
-            }
-            expected = {"revision": m["confirmed_revision"], "audio_sha256": hashes}
+        expected = (
+            duration_approval_payload(p, m, d, windows) if approval.exists() else None
+        )
         if not approval.exists() or read(approval) != expected:
             status(
                 p,
@@ -832,14 +996,23 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
 
 
 def poll(p, aid, cfg):
-    confirmed(p)
+    if not (p / "budget.json").exists():
+        raise Stop("尝试不存在或没有可查询的远端任务 ID")
     a = read(p / "budget.json")["attempts"].get(aid)
     if not a or a["kind"] != "video" or not a.get("remote_id"):
         raise Stop("尝试不存在或没有可查询的远端任务 ID")
-    if (
-        time.time() - a["created_at"] > 7 * 86400
-        and not (p / "clips" / f"{aid}.mp4").exists()
-    ):
+    path = p / "clips" / f"{aid}.mp4"
+    meta_path = p / "clips" / f"{aid}.json"
+    if a["state"] == "settled" and path.exists():
+        usage = read(meta_path).get("output_seconds") if meta_path.exists() else None
+        print(
+            json.dumps(
+                {"attempt": aid, "path": str(path), "output_seconds": usage, "cached": True},
+                ensure_ascii=False,
+            )
+        )
+        return
+    if time.time() - a["created_at"] > 7 * 86400 and not path.exists():
         if a["state"] == "submitted":
             update(p, BATCH, aid, state="unknown")
         status(p, "结果未知", current_step="远端查询已超过七天")
@@ -878,17 +1051,24 @@ def poll(p, aid, cfg):
         "url": url,
         "output_seconds": usage,
     }
-    atomic(p / "clips" / f"{aid}.json", meta)
+    atomic(meta_path, meta)
     raw = download(url)
-    if len(raw) > 200 * 1024 * 1024:
-        raise Stop("视频文件过大")
-    path = p / "clips" / f"{aid}.mp4"
     binary_atomic(path, raw)
+    draft_path = p / "confirmed" / f"{a['revision']}.json"
+    expect_audio = (
+        draft_path.exists()
+        and (read(draft_path).get("settings") or {}).get("generate_audio") is True
+    )
     try:
         media = probe(path)
-        stream = next(x for x in media["streams"] if x["codec_type"] == "video")
+        streams = media.get("streams") or []
+        stream = next((x for x in streams if x.get("codec_type") == "video"), None)
+        if not stream or not stream.get("height"):
+            raise Stop("视频缺少有效画面轨道；请检查素材")
         if abs(stream["width"] / stream["height"] - 9 / 16) > 0.01:
             raise Stop("视频不是竖屏 9:16；请检查素材")
+        if expect_audio and not any(x.get("codec_type") == "audio" for x in streams):
+            raise Stop("原生音效视频缺少音轨；请检查素材")
         if duration(path) + 0.05 < usage:
             raise Stop("视频时长不足；请检查素材")
         subprocess.run(
@@ -941,46 +1121,69 @@ def main():
     p = task_path(args.task)
     if not p.is_dir():
         raise Stop("任务不存在")
-    cfg = load_config(ROOT)
     with lock(p):
-        setup(cfg)
-        ensure_settings(p, cfg)
-        if args.command == "tts":
-            tts(p, args.shot, cfg, args.retry_unknown)
-        elif args.command == "video":
-            video(p, args.shot, args.seconds, cfg, args.part, args.redo)
-        elif args.command == "poll":
+        if args.command == "reconcile":
+            setup({"base": load_minimax_base(ROOT)})
+            print(json.dumps({"reconciled": reconcile(p, BATCH, TASK_LIMIT)}))
+            return
+        if args.command == "poll":
+            cfg = load_config(ROOT)
+            setup(cfg)
             poll(p, args.attempt, cfg)
-        elif args.command == "plan":
+            return
+        if args.command == "video":
+            cfg = load_config(ROOT)
+            setup(cfg)
+            ensure_settings(p, cfg)
+            video(p, args.shot, args.seconds, cfg, args.part, args.redo)
+            return
+        if args.command == "tts":
+            _, d = confirmed(p)
+            selected = d.get("settings", {}).get("tts_provider", "minimax")
+            cfg = (
+                {"base": load_minimax_base(ROOT)}
+                if selected == "volcengine"
+                else load_config(ROOT)
+            )
+            setup(cfg)
+            ensure_settings(p, cfg)
+            tts(p, args.shot, cfg, args.retry_unknown)
+            return
+        base_cfg = {"base": load_minimax_base(ROOT)}
+        setup(base_cfg)
+        ensure_settings(p, base_cfg)
+        if args.command == "plan":
             build_plan(p)
         elif args.command == "assets":
             make_assets(p)
-        elif args.command == "reconcile":
-            print(json.dumps({"reconciled": reconcile(p, BATCH, TASK_LIMIT)}))
         elif args.command == "recover-tts":
             recover_tts(p, args.shot)
         else:
             m, d = confirmed(p)
-            total = audio_total(p, d)
-            hashes = {
-                s["id"]: fingerprint(
-                    p / "audio" / f"{attempt_id_for(p, 'tts', s['id'])}.mp3"
-                )
-                for s in d["shots"]
-            }
+            windows = sound_windows(d)
+            narration_total = audio_total(p, d)
+            total = sum(windows.values()) if windows else narration_total
             atomic(
                 p / "duration-approval.json",
-                {"revision": m["confirmed_revision"], "audio_sha256": hashes},
+                duration_approval_payload(p, m, d, windows),
             )
             status(p, "生成中", current_step="已确认配音时长", duration_seconds=total)
             print(
-                f'已记录版本 {m["confirmed_revision"]} 的配音时长 {total:.3f} 秒继续决定'
+                f'已记录版本 {m["confirmed_revision"]} 的目标时长 {total:.3f} 秒继续决定'
             )
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (Stop, BudgetError, ValueError, KeyError, OSError) as e:
+    except (
+        Stop,
+        BudgetError,
+        ValueError,
+        KeyError,
+        OSError,
+        StopIteration,
+        subprocess.CalledProcessError,
+    ) as e:
         print("暂停：" + str(e), file=sys.stderr)
         sys.exit(1)

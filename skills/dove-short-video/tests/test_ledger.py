@@ -71,5 +71,23 @@ class LedgerTests(unittest.TestCase):
             (self.task/'budget.json').unlink()
             with self.assertRaises(BudgetError): reserve(self.task,self.batch,50,'tts','s03','hash',1,1)
             self.assertIn(b, read(self.batch/'ledger.json')['attempts'])
+    def test_authorized_revoice_does_not_exhaust_regular_video_redos(self):
+        from dove import atomic
+        with lock(self.task):
+            for s in ('s1','s2','s3'):
+                aid=reserve(self.task,self.batch,100,'tts',s,'fp1',1,1)
+                update(self.task,self.batch,aid,state='settled',actual=1)
+            atomic(self.task/'revoice-authorization.json',{'revision':2,'shot_ids':['s1','s2','s3']})
+            for s in ('s1','s2','s3'):
+                aid=reserve(self.task,self.batch,100,'tts',s,'fp2',1,2)
+                update(self.task,self.batch,aid,state='completed_unsettled')
+            v1=reserve(self.task,self.batch,100,'video','s1-1','vp1',1,2)
+            update(self.task,self.batch,v1,state='settled',actual=1)
+            v2=reserve(self.task,self.batch,100,'video','s1-1','vp2',1,3)
+            update(self.task,self.batch,v2,state='settled',actual=1)
+            v3=reserve(self.task,self.batch,100,'video','s1-1','vp3',1,4)
+            update(self.task,self.batch,v3,state='settled',actual=1)
+            with self.assertRaises(BudgetError):
+                reserve(self.task,self.batch,100,'video','s1-1','vp4',1,5)
 
 if __name__ == '__main__': unittest.main()

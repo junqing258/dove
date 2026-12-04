@@ -174,6 +174,89 @@ class APITests(unittest.TestCase):
             mm.poll(self.p,attempt['id'],self.cfg)
             self.assertEqual(req.call_args.args[1],'GET')
 
+    def test_tts_allows_common_chinese_typography_punctuation(self):
+        draft=read(self.p/'confirmed'/'1.json')
+        draft['shots'][0]['narration']='“为什么——天空会变红……·”'
+        atomic(self.p/'confirmed'/'1.json',draft)
+        resp={'base_resp':{'status_code':0},'data':{'audio':'abcd'},'extra_info':{'usage_characters':20}}
+        with lock(self.p), patch.object(mm,'request',return_value=resp) as req, patch.object(mm,'duration',return_value=2):
+            mm.tts(self.p,'s1',self.cfg)
+            self.assertEqual(req.call_count,1)
+
+    def test_sound_windows_rejects_duplicate_ids_and_validates_tts_state(self):
+        bad_draft={
+            'revision':1,'visual_style':'风格',
+            'settings':{
+                'generate_audio':True,'target_seconds':16,
+                'sound_design':{'shots':[
+                    {'id':'s1','window':'0–6 秒'},
+                    {'id':'s1','window':'6–10 秒'},
+                    {'id':'s2','window':'10–16 秒'},
+                ]},
+            },
+            'shots':[{'id':'s1','narration':'一。','prompt':'画面'},{'id':'s2','narration':'二。','prompt':'画面'}],
+        }
+        with self.assertRaisesRegex(mm.Stop,'重复'):
+            mm.sound_windows(bad_draft)
+        good_draft={
+            'revision':1,'visual_style':'风格',
+            'settings':{
+                'generate_audio':True,'target_seconds':10,
+                'sound_design':{'shots':[{'id':'s1','window':'0–10 秒'}]},
+            },
+            'shots':[{'id':'s1','narration':'测试。','prompt':'画面'}],
+        }
+        atomic(self.p/'confirmed'/'1.json',good_draft)
+        # TTS 未完成时，即便启用了原生音效窗口也不可短路跳过校验。
+        with lock(self.p):
+            with self.assertRaisesRegex(mm.Stop,'先完成全部分镜配音'):
+                mm.build_plan(self.p)
+            with self.assertRaisesRegex(mm.Stop,'先完成全部分镜配音'):
+                mm.video(self.p,'s1',10,self.cfg)
+
+    def test_endpoint_ratio_allows_ai_9_16_and_uses_accurate_error_label(self):
+        import hashlib
+        import subprocess
+        img_ai=self.root/'ai_9_16.png'
+        img_sq=self.root/'square.png'
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=blue:s=768x1344','-frames:v','1','-y',str(img_ai)],check=True)
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=blue:s=512x512','-frames:v','1','-y',str(img_sq)],check=True)
+        with patch.object(mm,'ROOT',self.root):
+            item=mm.image_item({'path':'ai_9_16.png','sha256':hashlib.sha256(img_ai.read_bytes()).hexdigest()},'first_frame')
+            self.assertEqual(item['role'],'first_frame')
+            with self.assertRaisesRegex(mm.Stop,'首帧图须使用目标画幅'):
+                mm.image_item({'path':'square.png','sha256':hashlib.sha256(img_sq.read_bytes()).hexdigest()},'first_frame')
+
+    def test_poll_is_idempotent_when_settled_and_checks_native_audio(self):
+        import subprocess
+        with lock(self.p):
+            aid=mm.reserve(self.p,mm.BATCH,mm.TASK_LIMIT,'video','s1-1','fp',1040000,1)
+            mm.update(self.p,mm.BATCH,aid,state='submitted',remote_id='r1')
+            mm.update(self.p,mm.BATCH,aid,state='settled',actual=1040000)
+            (self.p/'clips').mkdir()
+            (self.p/'clips'/f'{aid}.mp4').write_bytes(b'cached')
+            with patch.object(mm,'request') as req:
+                mm.poll(self.p,aid,self.cfg)
+                req.assert_not_called()
+        # generate_audio=True 时 poll 应拒绝无音轨视频
+        draft=read(self.p/'confirmed'/'1.json')
+        draft['settings']={'generate_audio':True,'target_seconds':4,'sound_design':{'shots':[{'id':'s1','window':'0–4 秒'}]}}
+        atomic(self.p/'confirmed'/'1.json',draft)
+        silent_mp4=self.root/'silent.mp4'
+        subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=c=red:s=90x160:r=30:d=4','-c:v','libx264','-pix_fmt','yuv420p',str(silent_mp4)],check=True)
+        with lock(self.p):
+            aid2=mm.reserve(self.p,mm.BATCH,mm.TASK_LIMIT,'video','s2-1','fp',1040000,1)
+            mm.update(self.p,mm.BATCH,aid2,state='submitted',remote_id='r2')
+            resp={'task':{'status':'succeeded','content':{'url':'https://example.com/v.mp4'},'usage':{'output_seconds':4}}}
+            with patch.object(mm,'request',return_value=resp), patch.object(mm,'download',return_value=silent_mp4.read_bytes()):
+                with self.assertRaisesRegex(mm.Stop,'缺少音轨'):
+                    mm.poll(self.p,aid2,self.cfg)
+
+    def test_https_only_redirect_blocks_http_downgrade(self):
+        handler=mm.HttpsOnlyRedirect()
+        with self.assertRaisesRegex(mm.Stop,'HTTPS'):
+            handler.redirect_request(None,None,302,'Found',{},'http://insecure.example.com/a.mp4')
+
 if __name__=='__main__': unittest.main()
 
 # Workers share a task directory and exercise real kernel locks without a network call.

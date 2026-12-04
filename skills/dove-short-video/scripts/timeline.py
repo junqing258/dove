@@ -8,11 +8,15 @@ class AlignmentError(ValueError):
     pass
 
 
+BREAK_PUNCT = set("，。！？；：,.!?;:")
+CLOSING_PUNCT = set("”’」』》】）)]\"'…—")
+
+
 def significant(s):
     return "".join(c for c in unicodedata.normalize("NFKC", s).lower() if c.isalnum())
 
 
-def map_cues(text, subtitles, audio_duration, max_chars=22):
+def map_cues(text, subtitles, audio_duration, max_chars=15):
     if not isinstance(subtitles, list) or not subtitles:
         raise AlignmentError("字幕数据为空")
     tokens = []
@@ -42,31 +46,101 @@ def map_cues(text, subtitles, audio_duration, max_chars=22):
     if not source or source != significant(text):
         raise AlignmentError("时间戳文本与确认稿不一致，需人工校对")
     # 只在标点或词边界处切分原文，绝不在词内部猜测时间点。
-    ends = []
+    ends = {}
     count = 0
-    for _, _, norm in tokens:
+    for ti, (_, _, norm) in enumerate(tokens):
         count += len(norm)
-        ends.append(count)
+        ends[count] = ti
     chars = []
     consumed = 0
     begin_token = 0
     cues = []
     max_line = max_chars
+    saw_break = False
+    last_word_cut = None  # (len(chars), end_token) 供超长无标点句回退到最近词边界
     for idx, ch in enumerate(text):
         chars.append(ch)
         consumed += len(significant(ch))
         last = idx == len(text) - 1
-        boundary = ch in "，。！？；：,.!?;:" or last or len(chars) >= max_line
+        if ch in BREAK_PUNCT:
+            saw_break = True
+        if consumed in ends and ends[consumed] >= begin_token and len(chars) <= max_line:
+            last_word_cut = (len(chars), ends[consumed])
+        next_ch = text[idx + 1] if not last else ""
+        # 句末标点后紧跟连续标点或右引号时，先一起并入当前字幕再切分。
+        if saw_break and not last and (next_ch in BREAK_PUNCT or next_ch in CLOSING_PUNCT):
+            continue
+        boundary = saw_break or last or len(chars) >= max_line
         if not boundary:
             continue
+        if begin_token >= len(tokens):
+            if cues and len(cues[-1]["text"]) + len(chars) <= max_line:
+                cues[-1]["text"] += "".join(chars)
+                chars = []
+                saw_break = False
+                last_word_cut = None
+                continue
+            raise AlignmentError("无法在词边界安全切分字幕")
         if consumed not in ends:
+            if len(chars) >= max_line and last_word_cut is not None:
+                cut_len, cut_token = last_word_cut
+                head = "".join(chars[:cut_len])
+                cues.append(
+                    {
+                        "text": head,
+                        "start": tokens[begin_token][0],
+                        "end": min(tokens[cut_token][1], audio_duration),
+                    }
+                )
+                chars = chars[cut_len:]
+                begin_token = cut_token + 1
+                saw_break = any(c in BREAK_PUNCT for c in chars)
+                last_word_cut = None
+                if not last:
+                    continue
+                if consumed in ends and ends[consumed] >= begin_token and len(chars) <= max_line:
+                    end_token = ends[consumed]
+                    cues.append(
+                        {
+                            "text": "".join(chars),
+                            "start": tokens[begin_token][0],
+                            "end": min(tokens[end_token][1], audio_duration),
+                        }
+                    )
+                    chars = []
+                    saw_break = False
+                    begin_token = end_token + 1
+                    continue
             if last or len(chars) >= max_line:
                 raise AlignmentError("无法在词边界安全切分字幕")
             continue
-        end_token = ends.index(consumed)
+        end_token = ends[consumed]
+        if end_token < begin_token:
+            if cues and len(cues[-1]["text"]) + len(chars) <= max_line:
+                cues[-1]["text"] += "".join(chars)
+                chars = []
+                saw_break = False
+                last_word_cut = None
+                continue
+            raise AlignmentError("无法在词边界安全切分字幕")
         cue = "".join(chars)
         if len(cue) > max_line:
-            raise AlignmentError("字幕过长，需人工拆分")
+            if last_word_cut is not None:
+                cut_len, cut_token = last_word_cut
+                cues.append(
+                    {
+                        "text": "".join(chars[:cut_len]),
+                        "start": tokens[begin_token][0],
+                        "end": min(tokens[cut_token][1], audio_duration),
+                    }
+                )
+                chars = chars[cut_len:]
+                begin_token = cut_token + 1
+                if len(chars) > max_line or end_token < begin_token:
+                    raise AlignmentError("字幕过长，需人工拆分")
+                cue = "".join(chars)
+            else:
+                raise AlignmentError("字幕过长，需人工拆分")
         cues.append(
             {
                 "text": cue,
@@ -75,6 +149,8 @@ def map_cues(text, subtitles, audio_duration, max_chars=22):
             }
         )
         chars = []
+        saw_break = False
+        last_word_cut = None
         begin_token = end_token + 1
     if chars or "".join(c["text"] for c in cues) != text:
         raise AlignmentError("字幕无法保留确认原文")

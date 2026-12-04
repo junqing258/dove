@@ -51,7 +51,28 @@ class VolcengineTests(unittest.TestCase):
         self.assertEqual(usage['text_words'],2)
         self.assertEqual(map_cues('你好。',rows,1)[0]['end'],.8)
         with self.assertRaises(v.VolcengineError): v.parse_stream(chunks[:-1])
-        with self.assertRaises(v.VolcengineError): v.parse_stream(stream({'code':500,'message':'x'}))
+        with self.assertRaisesRegex(v.VolcengineError, 'code=500'): v.parse_stream(stream({'code':500,'message':'x'}))
+    def test_stream_handles_null_words_and_zero_duration_token(self):
+        chunks=stream(
+            {'code':0,'data':base64.b64encode(b'abc').decode()},
+            {'code':0,'sentence':{'words':None}},
+            {'code':0,'sentence':{'words':[{'word':'你','startTime':0.1,'endTime':0.1},{'word':'好','startTime':0.2,'endTime':0.6}]}},
+            {'code':20000000,'usage':{'text_words':2}},
+        )
+        audio,rows,_=v.parse_stream(chunks)
+        self.assertEqual(audio,b'abc')
+        cues=map_cues('你好。',rows,1.0)
+        self.assertEqual([c['text'] for c in cues],['你好。'])
+    def test_http_error_reports_status_without_leaking_key(self):
+        from urllib.error import HTTPError
+        err=HTTPError(v.URL,429,'secret-body',{},None)
+        with patch.object(v.urllib.request,'build_opener') as opener:
+            opener.return_value.open.side_effect=err
+            with self.assertRaises(v.VolcengineError) as caught:
+                v.synthesize({'key':'super-secret-key'},v.payload('你好'),'req1')
+        self.assertIn('429',str(caught.exception))
+        self.assertNotIn('super-secret-key',str(caught.exception))
+        self.assertNotIn('secret-body',str(caught.exception))
     def test_ledger_preserves_reservation_and_blocks_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); p=root/'task'; p.mkdir(); previous=mm.BATCH; mm.BATCH=root/'batch'

@@ -83,6 +83,49 @@ def lock(p):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def resolve_workspace_file(raw_path, label):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        fail("missing " + label)
+    path = Path(raw_path)
+    resolved = (path if path.is_absolute() else ROOT / path).resolve()
+    if not resolved.is_relative_to(ROOT.resolve()) or not resolved.is_file():
+        fail(f"{label} must be a file inside the workspace: {raw_path}")
+    return resolved
+
+
+def _validate_image_ref(ref, label):
+    if not isinstance(ref, dict):
+        fail(f"invalid {label}")
+    path_value, digest_value = ref.get("path"), ref.get("sha256")
+    if (
+        not isinstance(path_value, str)
+        or not path_value.strip()
+        or not isinstance(digest_value, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", digest_value)
+    ):
+        fail(f"invalid {label} path or sha256")
+
+
+def default_new_video_audio(draft):
+    settings = draft.setdefault("settings", {})
+    if not isinstance(settings, dict) or settings.get("generate_audio") is False:
+        return
+    settings.setdefault("generate_audio", True)
+    if "sound_design" in settings:
+        return
+    shots = draft.get("shots")
+    if not isinstance(shots, list) or not shots or not all(isinstance(s, dict) for s in shots):
+        return  # validate_draft reports malformed shots.
+    count = len(shots)
+    target = settings.setdefault("target_seconds", 6 * count)
+    if type(target) is not int or not 4 * count <= target <= 15 * count:
+        fail("target_seconds must allow 4–15 seconds per native-audio shot")
+    settings["sound_design"] = {"shots": [
+        {"id": shot.get("id"), "window": f"{i * target // count}–{(i + 1) * target // count} 秒"}
+        for i, shot in enumerate(shots)
+    ]}
+
+
 def validate_draft(d):
     if type(d.get("revision")) is not int or d["revision"] < 1:
         fail("revision must be a positive integer")
@@ -95,6 +138,7 @@ def validate_draft(d):
     if not isinstance(shots, list) or not shots:
         fail("shots must be nonempty")
     ids = set()
+    shot_order = []
     for s in shots:
         if not isinstance(s, dict):
             fail("invalid shot")
@@ -104,11 +148,94 @@ def validate_draft(d):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", s["id"]) or s["id"] in ids:
             fail("invalid or duplicate shot ID")
         ids.add(s["id"])
+        shot_order.append(s["id"])
     if (
         d["input_mode"] == "original"
         and "".join(s["narration"] for s in shots) != d["original_input"]
     ):
         fail("original narration must preserve exact original text and order")
+
+    settings = d.get("settings")
+    if settings is not None:
+        if not isinstance(settings, dict):
+            fail("settings must be an object")
+        provider = settings.get("tts_provider")
+        if provider is not None and provider not in ("minimax", "volcengine"):
+            fail("invalid settings.tts_provider")
+        gender = settings.get("voice_gender")
+        if gender is not None and gender not in ("male", "female"):
+            fail("invalid settings.voice_gender")
+        voice = settings.get("voice")
+        if voice is not None and (not isinstance(voice, str) or not voice.strip()):
+            fail("invalid settings.voice")
+        if "storyboard_required" in settings and not isinstance(
+            settings["storyboard_required"], bool
+        ):
+            fail("invalid settings.storyboard_required")
+        if "generate_audio" in settings and not isinstance(
+            settings["generate_audio"], bool
+        ):
+            fail("invalid settings.generate_audio")
+        if settings.get("generate_audio") is True:
+            target_seconds = settings.get("target_seconds")
+            if type(target_seconds) is not int or target_seconds <= 0:
+                fail("generate_audio requires positive integer settings.target_seconds")
+            sd = settings.get("sound_design")
+            if not isinstance(sd, dict) or not isinstance(sd.get("shots"), list):
+                fail("generate_audio requires settings.sound_design.shots")
+            cursor = 0
+            seen_sd = []
+            for row in sd["shots"]:
+                if (
+                    not isinstance(row, dict)
+                    or not isinstance(row.get("id"), str)
+                    or not isinstance(row.get("window"), str)
+                ):
+                    fail("invalid sound_design shot entry")
+                if row["id"] in seen_sd:
+                    fail("duplicate shot ID in sound_design")
+                match = re.fullmatch(r"(\d+)\s*[–-]\s*(\d+)\s*秒", row["window"])
+                if not match:
+                    fail("invalid sound_design window: " + row["window"])
+                start, end = map(int, match.groups())
+                if start != cursor or not 4 <= end - start <= 15:
+                    fail("sound_design windows must be contiguous and 4–15 seconds")
+                seen_sd.append(row["id"])
+                cursor = end
+            if seen_sd != shot_order or cursor != target_seconds:
+                fail("sound_design windows do not match shots or target_seconds")
+        char_ref = settings.get("character_reference")
+        char_shot_ids = set()
+        if char_ref is not None:
+            _validate_image_ref(char_ref, "settings.character_reference")
+            ref_ids = char_ref.get("shot_ids")
+            if (
+                not isinstance(ref_ids, list)
+                or not ref_ids
+                or any(not isinstance(x, str) or x not in ids for x in ref_ids)
+                or len(ref_ids) != len(set(ref_ids))
+            ):
+                fail("invalid settings.character_reference.shot_ids")
+            char_shot_ids = set(ref_ids)
+    else:
+        settings = {}
+        char_shot_ids = set()
+
+    storyboard_required = settings.get("storyboard_required") is True
+    for s in shots:
+        endpoints = []
+        for field in ("first_frame", "last_frame"):
+            if field in s and s[field] is not None:
+                _validate_image_ref(s[field], f"shot {s['id']} {field}")
+                endpoints.append(field)
+        has_board = False
+        if "storyboard" in s and s["storyboard"] is not None:
+            _validate_image_ref(s["storyboard"], f"shot {s['id']} storyboard")
+            has_board = True
+        if endpoints and (has_board or s["id"] in char_shot_ids):
+            fail("shot endpoints cannot be combined with storyboard or character_reference: " + s["id"])
+        if storyboard_required and not endpoints and not has_board:
+            fail("missing storyboard or endpoint image for shot: " + s["id"])
 
 
 def probe(path):
@@ -233,8 +360,10 @@ def ass_time(t):
     return f"{h}:{m:02}:{s:02}.{cs:02}"
 
 
-def run(cmd):
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+def run(cmd, cwd=None):
+    subprocess.run(
+        cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=cwd
+    )
 
 
 def main():
@@ -268,6 +397,11 @@ def main():
         )
         if args.cmd == "init":
             d = read(args.draft)
+            previous = p / "draft.json"
+            if not previous.exists():
+                default_new_video_audio(d)
+            elif (read(previous).get("settings") or {}).get("generate_audio") is True:
+                default_new_video_audio(d)
             validate_draft(d)
             if (p / "draft.json").exists() and d["revision"] <= read(p / "draft.json")[
                 "revision"
@@ -298,11 +432,14 @@ def main():
             total_samples = 0
             rows = []
             for s, x in zip(d["shots"], items):
-                audio = Path(x["audio"]).resolve()
+                audio = resolve_workspace_file(x.get("audio"), f"audio for {s['id']}")
                 samples = len(decode_pcm(audio)) // AUDIO_BYTES_PER_FRAME
                 dur = samples / AUDIO_RATE
                 total = total_samples / AUDIO_RATE
-                clips = [str(Path(c).resolve()) for c in x.get("clips", [])]
+                clips = [
+                    str(resolve_workspace_file(c, f"clip for {s['id']}"))
+                    for c in x.get("clips", [])
+                ]
                 if not clips:
                     fail("missing clips for " + s["id"])
                 if sum(duration(c) for c in clips) + 1 / FPS + 0.001 < dur:
@@ -320,9 +457,10 @@ def main():
                         and last <= start < end <= dur + 0.001
                     ):
                         fail("invalid cue boundaries: " + s["id"])
-                    if len(c["text"].split("\n")) > 2 or any(
-                        len(line) > 22 for line in c["text"].split("\n")
-                    ):
+                    lines = c["text"].split("\n")
+                    if len(lines) > 2 or (
+                        len(lines) == 2 and any(len(line) > 22 for line in lines)
+                    ) or (len(lines) == 1 and len(lines[0]) > 28):
                         fail("cue too long; split before confirmation")
                     last = end
                 rows.append(
@@ -382,7 +520,7 @@ def main():
             font = args.font
             if any(c in font for c in ",\n\r"):
                 fail("invalid font")
-            header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
             header += f"Style: Default,{font},56,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,96,96,240,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
             for row in data["shots"]:
                 for c in row["cues"]:
@@ -469,110 +607,115 @@ def main():
                     str(joined),
                 ]
             )
-            # 路径按 FFmpeg 滤镜解析器的规则转义。
-            subpath = (
-                str(out / "subtitles.ass")
-                .replace("\\", "\\\\")
-                .replace(":", "\\:")
-                .replace("'", "\\'")
-            )
+            # 在输出目录内用相对文件名引用字幕，避免工作区路径特殊字符干扰 FFmpeg 滤镜解析。
             temp = out / "final.tmp.mp4"
-            run(
-                [
-                    "ffmpeg",
-                    "-v",
-                    "error",
-                    "-y",
-                    "-i",
-                    str(joined),
-                    "-i",
-                    str(narration),
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "1:a:0",
-                    "-vf",
-                    f"ass='{subpath}'",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-profile:v",
-                    "high",
-                    "-level:v",
-                    "4.0",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-maxrate",
-                    "12M",
-                    "-bufsize",
-                    "24M",
-                    "-c:a",
-                    "aac",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
-                    "-b:a",
-                    "128k",
-                    "-movflags",
-                    "+faststart",
-                    str(temp),
-                ]
-            )
-            info = probe(temp)
-            video = next(s for s in info["streams"] if s["codec_type"] == "video")
-            audio = next(s for s in info["streams"] if s["codec_type"] == "audio")
-            if (
-                video["codec_name"],
-                video["width"],
-                video["height"],
-                video["pix_fmt"],
-                video["r_frame_rate"],
-                audio["codec_name"],
-                audio["sample_rate"],
-                audio["channels"],
-            ) != ("h264", 1080, 1920, "yuv420p", "30/1", "aac", "48000", 2):
-                fail("output format validation failed")
-            if (
-                abs(float(info["format"]["duration"]) - data["duration"])
-                > 1 / FPS + 0.001
-            ):
-                fail("output duration mismatch")
-            if abs(float(audio["duration"]) - data["duration"]) > 1 / FPS + 0.001:
-                fail("output audio duration mismatch")
-            if abs(float(video["duration"]) - data["duration"]) > 1 / FPS + 0.001:
-                fail("output video duration mismatch")
-            run(["ffmpeg", "-v", "error", "-i", str(temp), "-f", "null", "-"])
-            meter = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-nostats",
-                    "-i",
-                    str(temp),
-                    "-filter_complex",
-                    "ebur128=peak=true",
-                    "-f",
-                    "null",
-                    "-",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                check=True,
-                text=True,
-            ).stderr
-            summary = meter.rsplit("Summary:", 1)[-1]
-            loud = re.search(r"Integrated loudness:\s*I:\s*([-+\d.]+) LUFS", summary)
-            peak = re.search(r"True peak:\s*Peak:\s*([-+\d.]+) dBFS", summary)
-            if (
-                not loud
-                or not peak
-                or not (-16 <= float(loud.group(1)) <= -14)
-                or float(peak.group(1)) > -1
-            ):
-                fail("output loudness or true peak validation failed")
-            os.replace(temp, out / "final.mp4")
+            try:
+                run(
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-y",
+                        "-i",
+                        str(joined.resolve()),
+                        "-i",
+                        str(narration.resolve()),
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0",
+                        "-vf",
+                        "ass=subtitles.ass",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-profile:v",
+                        "high",
+                        "-level:v",
+                        "4.0",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-maxrate",
+                        "12M",
+                        "-bufsize",
+                        "24M",
+                        "-c:a",
+                        "aac",
+                        "-ar",
+                        "48000",
+                        "-ac",
+                        "2",
+                        "-b:a",
+                        "128k",
+                        "-movflags",
+                        "+faststart",
+                        str(temp.resolve()),
+                    ],
+                    cwd=out,
+                )
+                info = probe(temp)
+                video = next(
+                    (s for s in info["streams"] if s["codec_type"] == "video"), None
+                )
+                audio = next(
+                    (s for s in info["streams"] if s["codec_type"] == "audio"), None
+                )
+                if not video or not audio:
+                    fail("output missing video or audio stream")
+                if (
+                    video["codec_name"],
+                    video["width"],
+                    video["height"],
+                    video["pix_fmt"],
+                    video["r_frame_rate"],
+                    audio["codec_name"],
+                    audio["sample_rate"],
+                    audio["channels"],
+                ) != ("h264", 1080, 1920, "yuv420p", "30/1", "aac", "48000", 2):
+                    fail("output format validation failed")
+                if (
+                    abs(float(info["format"]["duration"]) - data["duration"])
+                    > 1 / FPS + 0.001
+                ):
+                    fail("output duration mismatch")
+                if abs(float(audio["duration"]) - data["duration"]) > 1 / FPS + 0.001:
+                    fail("output audio duration mismatch")
+                if abs(float(video["duration"]) - data["duration"]) > 1 / FPS + 0.001:
+                    fail("output video duration mismatch")
+                run(["ffmpeg", "-v", "error", "-i", str(temp), "-f", "null", "-"])
+                meter = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-nostats",
+                        "-i",
+                        str(temp),
+                        "-filter_complex",
+                        "ebur128=peak=true",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    check=True,
+                    text=True,
+                ).stderr
+                summary = meter.rsplit("Summary:", 1)[-1]
+                loud = re.search(r"Integrated loudness:\s*I:\s*([-+\d.]+) LUFS", summary)
+                peak = re.search(r"True peak:\s*Peak:\s*([-+\d.]+) dBFS", summary)
+                if (
+                    not loud
+                    or not peak
+                    or not (-16 <= float(loud.group(1)) <= -14)
+                    or float(peak.group(1)) > -1
+                ):
+                    fail("output loudness or true peak validation failed")
+                os.replace(temp, out / "final.mp4")
+            finally:
+                if temp.exists():
+                    temp.unlink()
             m.update(
                 state="完成",
                 latest_success={
@@ -588,7 +731,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as e:
+    except (ValueError, KeyError, OSError, StopIteration, subprocess.CalledProcessError) as e:
         message = (
             e.stderr.decode(errors="replace")[-1500:]
             if isinstance(e, subprocess.CalledProcessError)

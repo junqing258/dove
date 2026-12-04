@@ -5,6 +5,7 @@ import binascii
 import json
 import math
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -81,7 +82,7 @@ def parse_stream(lines):
             usage = item.get("usage")
             continue
         if code != 0:
-            raise VolcengineError("语音服务返回错误，结果须核对")
+            raise VolcengineError(f"语音服务返回错误（code={code}），结果须核对")
         if item.get("data"):
             try:
                 audio.extend(base64.b64decode(item["data"], validate=True))
@@ -91,8 +92,10 @@ def parse_stream(lines):
                 raise VolcengineError("语音响应过大")
         sentence = item.get("sentence")
         if sentence:
+            if not isinstance(sentence, dict):
+                raise VolcengineError("时间戳格式无效")
             words = []
-            for word in sentence.get("words", []):
+            for word in sentence.get("words") or []:
                 try:
                     begin = float(word["startTime"])
                     end = float(word["endTime"])
@@ -106,12 +109,23 @@ def parse_stream(lines):
                         raise ValueError
                 except (TypeError, KeyError, ValueError):
                     raise VolcengineError("时间戳格式无效") from None
+                has_significant = any(
+                    c.isalnum() for c in unicodedata.normalize("NFKC", text)
+                )
                 if end > begin:
                     words.append(
                         {
                             "word": text,
                             "time_begin": begin * 1000,
                             "time_end": end * 1000,
+                        }
+                    )
+                elif has_significant:
+                    words.append(
+                        {
+                            "word": text,
+                            "time_begin": begin * 1000,
+                            "time_end": begin * 1000 + 1,
                         }
                     )
             if words:
@@ -141,5 +155,9 @@ def synthesize(config, body, request_id):
             logid = response.headers.get("X-Tt-Logid")
             audio, rows, usage = parse_stream(response)
             return audio, rows, usage, logid
+    except urllib.error.HTTPError as error:
+        raise VolcengineError(
+            f"语音服务返回 HTTP {error.code}；结果未知，保留预留并停止重试"
+        ) from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise VolcengineError("语音请求失败或结果未知；保留预留并停止重试") from None
