@@ -33,6 +33,15 @@ class VolcengineTests(unittest.TestCase):
             mm.ensure_settings(p,cfg)
             self.assertEqual(read(p/'confirmed'/'1.settings.json')['voice'],'old-voice')
 
+    def test_voice_direction_is_sent_separately_from_dialogue(self):
+        request = v.payload("好，你们吃席去。", "zh_male_sunwukong_uranus_bigtts",
+                            voice_direction="压着火，带点讥笑。")["req_params"]
+        self.assertEqual(request["text"], "好，你们吃席去。")
+        self.assertEqual(json.loads(request["additions"])["context_texts"], ["压着火，带点讥笑。"])
+        self.assertNotIn("additions", v.payload("你好。")["req_params"])
+        with self.assertRaises(v.VolcengineError):
+            v.payload("你好。", voice_direction=" ")
+
     def test_request_uses_tts2_subtitles(self):
         params=v.payload("你好。")
         self.assertTrue(params["req_params"]["audio_params"]["enable_subtitle"])

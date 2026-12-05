@@ -64,7 +64,7 @@
      python3 "$FFMPEG_SKILL/scripts/look.py" outputs/<task>/clips/<attempt-id>.mp4 \
        --tiles 3x2 -o outputs/<task>/inspections/<shot-id>-<attempt-id>.png --json-brief
      ```
-   - Agent 读取生成的网格联系表 PNG，与已确认的首尾帧/角色参考图对照，检查动作主体、关键接触、首尾构图、明显人物漂移或穿帮；将发现的问题按镜头 ID 和时间点记录给用户。
+   - Agent 读取生成的网格联系表 PNG，与已确认的首尾帧/角色参考图对照，检查动作主体、关键接触、首尾构图、明显人物漂移或穿帮；将发现的问题按镜头 ID 和时间点记录给用户。联系表抽取区间中间帧，不能保证覆盖首尾或关键动作；另用 `--at` 抽取首尾附近及关键接触点，并记录实际审看的时间点。
    - `look.py` 不会创建输出目录，`-o` 的父目录必须先 `mkdir -p`；也不能省略 `-o`，否则默认把 `<name>_sheet.png` 写在 `clips/` 旁边，污染原件目录。重跑到同一 `inspections/` 路径时，已存在的 PNG 默认会被拒绝；联系表与 `.ass` 归档属于派生输出，可按需传 `--overwrite` 或换名（`check.py` 的 JSON 由 shell 重定向覆盖，不受此限）。
 2. **母版渲染后字幕与全片检查**：
    - `dove.py render` 产出 `versions/<v>/final.mp4` 后，生成联系表，重点核查中文字幕是否落入安全区、两行换行是否自然、相邻镜头切换有无异常黑屏：
@@ -81,7 +81,7 @@
    - `check.py --platform` 校验的是时长、画幅、分辨率、帧率、编码、像素格式、色彩标签、文件大小、响度与真峰值；**不校验码率、封装或安全区**。安全区用 `look.py --safe` 叠色块或 `graphics.py` / `overlay.py --platform` 留边辅助检查；码率由 `probe.py` 读取、由 `dove.py render` 的 12 Mbps 上限保证。
    - **退出码约定**：`check.py` 只要存在任一 `FAIL` 项就会返回退出码 `1`（在 `--json` 下失败报告仍会完整输出到 `stdout` 重定向文件）。自动化脚本中应以 JSON 报告的 `ok` / `failed` 字段为准，避免 `set -e` 或 `&&` 在检查出问题时直接中断。
    - `--content` 会额外给出黑帧、冻结、静音、闪帧等行，比只看联系表更适合检查“异常黑屏”“静音尾段”这类问题。注意其阈值：黑帧与静音约达到全片 95% 时长、或整片冻结时才 `FAIL`；普通淡入淡出、黑场转场通常只触发 `WARN`（闪帧、丢帧、首帧也仅为 `WARN`）。因此 `WARN` 可作为人工复核信号，而 `FAIL` 是交付拦截项，不能以“有意转场/留白”为由跳过。
-   - 60 秒以上的成片只用 3x2 时约每 10 秒才一帧，偏粗；母版改用 4x3 或更大网格，并对可疑区间用 `--at` 补帧。
+   - 60 秒以上的成片只用 3x2 时约每 10 秒才一帧，偏粗；母版改用 4x3 或更大网格，并对字幕变化点、每个切镜前后和可疑区间用 `--at` 补帧，记录审看者及覆盖时间点；未覆盖区间不能视为已通过视觉验收。
 3. **单镜重做后的回归比对**：
    - **基准版本 `PREV` 与 `prepared.json` 的记录时机**：`dove.py prepare` 会原地覆写唯一的 `outputs/<task>/prepared.json`（`versions/<v>/` 不保留历史副本），`dove.py render` 成功后会直接覆写 `manifest.json` 的 `latest_success` 且不保留历史列表。因此必须在**执行新版 `dove.py prepare` 之前**，先从 `manifest.json` 读取并保存旧的 `latest_success.path` 作为 `PREV`（若未提前记录，则从 `outputs/<task>/versions/` 中查找版本号小于 `<v>` 且存在 `final.mp4` 的最大版本，不要硬编码 `versions/<v-1>`，避免命中失败渲染留下的空目录），同时将旧 `prepared.json` 备份到 `outputs/<task>/inspections/v<old>-prepared.json` 供后续核对。
    - 仅重做某一时间段（例如 `12–18 秒`）生成新版本后，按声音模式区分画面与音频差异检查（参见上游 [`check.py`](https://raw.githubusercontent.com/kajisho5/ffmpeg-skill/main/scripts/check.py)）：
@@ -109,11 +109,11 @@
    - `--change-floor` 是 **1–254 的整数**，表示网格块内最大通道差值（默认随 `--change-grid` 变化），不是小数或百分比；默认网格 32×18 下的默认值就是 `24`，显式写 24 只是便于审计。
    - **`--compare` 的前置条件**：两侧总帧数必须一致；帧数不等时 `check.py` 直接以 `not_compared` 判 `FAIL`。若本地修片改变了时长，只有 `--expect-removed` 能处理被裁掉的段，不能直接比。
    - **边界说明**：
-     - 画面侧：`--expect-changed` 仅按网格像素差检查画面变化范围；由于 `dove.py render` 会对全片重新编码并重烧录字幕，目标区间外可能出现编码级轻微像素差异，须明确 `--change-floor` 及重编码容差。
+     - 画面侧：`--expect-changed` 仅按网格像素差检查画面变化范围；由于 `dove.py render` 会对全片重新编码并重烧录字幕，目标区间外可能出现编码级轻微像素差异，须用同源重编码基线确定并记录 `--change-floor` 和容差，区间外 FAIL 须复核，不能直接忽略。另独立比较总时长及逐帧时间戳；比较无法完成或发现未预期偏移时标记未通过。
      - 音频侧：在默认的原生音效模式（`generate_audio=true`）下，单镜重做视频后会重新执行 `mix_native_audio()`（每次 `minimax.py assets` 都会重写各镜的 `audio/<shot>-mix.wav`），且 `dove.py` 的 `create_narration()` 会对**整条拼接音轨**重跑 `loudnorm`；因此该时段音频必然变化，且区间外全片电平也会变。上游 `check.py` 的 `audio_change_scope` 对“声明区间外的变化”直接判 `FAIL`（不是只给 WARN），而声明整片 `0-<总时长>` 既几乎不提供有效约束、若向下取整小于实测音频轨长还会误报尾段 `FAIL`。因此情况 2 建议省略 `--expect-audio-changed`，改以 `prepare` 前备份的旧 `prepared.json` 与新版 `prepared.json` 比对未改动镜头的 `audio_sha256`（并辅以 `probe.py` 音视频轨长核对）；不要一边声明 `12-18`、一边把区间外 `FAIL` 解释为“微漂误判”（`--expect-audio-changed` 也仅在两侧总时长一致时可比）。
-     - 纯旁白模式（情况 1）音频 PCM 不变，`--expect-audio-changed none` 可以保留；自动验收仍以 JSON 的 `ok` / `failed` 为准。
+     - 纯旁白模式（情况 1）若音频 PCM 不变，`--expect-audio-changed none` 可以保留；自动验收仍以 JSON 的 `ok` / `failed` 为准。
 
-> 注：网格联系表属于抽帧初筛，可拦截大部分构图、人物变形与字幕溢出问题，但仍不能替代流畅度、音画细节与手机实机播放的最终人工验收。
+> 注：网格联系表属于抽帧初筛，仅能发现抽中画面中可见的构图、人物变形与字幕溢出问题，但仍不能替代流畅度、音画细节与手机实机播放的最终人工验收。
 
 ### 3.2 场景 B：本地剪辑修正片段（`cut.py` / `fit.py` → `clip-overrides.json`）
 
@@ -282,7 +282,7 @@
   - 安装给 Codex / Antigravity（全局）：`npx ffmpeg-skill --codex`（安装至 `~/.agents/skills/ffmpeg-skill`）；
   - 安装给 Cursor（全局）：`npx ffmpeg-skill --cursor`（安装至 `~/.cursor/skills/ffmpeg-skill`）；
   - 全部安装用 `npx ffmpeg-skill --all`，一键安装并自检用 `npx ffmpeg-skill setup`。
-  - 建议固定版本（如 `npx ffmpeg-skill@<version>`），脚本执行前按 `FFMPEG_SKILL` 环境变量或依次探测上述目录定位安装路径。
+  - 上述安装命令实施时均应固定版本（例如 `npx ffmpeg-skill@4.40.5 --dir .agents/skills`）。从仓库根目录可执行 `export FFMPEG_SKILL="$PWD/.agents/skills/ffmpeg-skill"`，再用 `test -f "$FFMPEG_SKILL/scripts/look.py"` 确认；其他环境按实际安装位置设置。升级后重新验收示例命令。
 - 若不想让安装器调用 brew/apt，使用 `npx ffmpeg-skill setup --no-ffmpeg`，自行安装 FFmpeg 后重跑自检。
 - **本地副本自检**：仅在首次启用、升级后或工具报错时运行 `python3 "$FFMPEG_SKILL/scripts/_contract.py" doctor --json` 核查**当前已安装副本**的依赖（注意：`npx ffmpeg-skill doctor --json` 检查的是 npm 拉取的包，未必与本地固定版本一致）。按返回 JSON 中的 `tools.<name>.usable == "yes"` 判断单个工具是否可用（该值为 `yes` / `no` / `unknown` 字符串），而非仅看全局 `ok`；例如缺少 `libvidstab` 不影响 `look.py`、`cut.py`、`audio.py`、`check.py`。
 
@@ -307,5 +307,5 @@
 | --- | --- | --- |
 | 1. 协作约定入文档 | 建议新增 `references/ffmpeg-skill.md` 作为执行期 runbook（本文档保留设计依据、决策记录与验收口径；可执行命令集中在一处维护，避免双份漂移），并在 `skills/dove-short-video/SKILL.md` 与 `references/workflow.md` 放置链接；写清四个节点（三个场景）、显式 `-o` / `mkdir -p` / `--write-ass` 约定、目录约束、用户确认门禁、与“剧情片分轨混音”的边界、降级规则与红线 | 文档清晰列出四个节点与降级规则，且未安装 `ffmpeg-skill` 时测试与原有流程 100% 通过 |
 | 2. 视觉验收与本地修片闭环 | 安装 `ffmpeg-skill` 并通过 `_contract.py doctor --json` 核验本地副本；用样片分别验证 `look.py` 联系表生成、裁切/变速（含 `--fps 30`、原生音效 `0.85x–1.15x` 变速复听与实际窗口时长余量）/原生音轨三类 `cut.py`/`fit.py` 修片（显式 `-o`，先 `--dry-run`），经用户明确同意后写入 `clip-overrides.json` 并走完 `minimax.py assets` → `dove.py prepare --assets` → `dove.py render` 成片 | 联系表可定位画面与字幕问题（明确区分海外安全区参考与国内 `MarginV=240` 规格）；修正片段经用户确认并通过 SHA-256 校验被正确选用、原件未被篡改、画幅为 9:16、时长不低于实际计划窗口/帧数且画质与声画同步符合约定；单镜重做回归在 `dove.py prepare` 前记录 `PREV` 并快照旧 `prepared.json`，完成画面差异（含 `--change-floor` 整数容差）、按声音模式区分的音频校验（纯旁白 `--expect-audio-changed none`；原生音效以快照前后的 `prepared.json` 指纹与 `probe.py` 轨长核对） |
-| 3. 母版后置包装验收 | 从 `versions/<v>/final.mp4` 开始，按推荐串联顺序试跑 `overlay.py` / `graphics.py`（带 `--font-file` / `--lang zh` / `--write-ass`；国内交付省略 `--platform` 按需传 `--margin`）、`audio.py --music --music-loop --duck --music-fade-out` 生成 `deliverables/v<v>/` 产物（每一步以上一步的输出为输入，只做单项时直接以母版为输入），`loudness.py` 复测并在超标时以 `-I -15 --tp -2` 归一化（无损拷贝视频轨），`check.py` 验收并确认视频规格合规时跳过多余 `export.py` 重编码 | 交付件实测响度符合 `-16 ~ -14 LUFS`、真峰值 `≤ -1 dBTP`、旁白清晰；`deliverables/v<v>/` 无散落 `_gfx.ass` 中间文件（`drawtext` 路径下不强求 `inspections/` 必存 `.ass`）；串联叠层未丢失前序图层；仅响度超标时未触发多余视频重编码；`versions/<v>/final.mp4` 哈希保持不变 |
-| 4. `dove.py` 原生回哺 | 建立短音频（含现有 `test_audio_timeline.py` 的 0.97s 零采样误差用例）、含静音与原生混音可复现样本及单遍基线，评估并实现带边界处理的 2-pass `loudnorm`（显式传回第一遍测量值、保留采样数，附单元测试），可选附带先缩放再拼图的 `preview-grid.png`（带 `-frames:v 1` 与短片边界处理）与字幕安全区可配置评估；同时在 `minimax.py::make_assets()` 中评估加固 `clip-overrides.json`：把 override 路径限制到 `clips/overrides/`、补齐 9:16 画幅校验，并明确 `confirmed_revision` 校验与“仅重做其他镜头时沿用旧 `attempt-id`”的策略（显式重签或按镜头窗口/配置失效） | 产出基线与两遍实测对照（含测量值、实际 `linear`/`dynamic` 模式及静音/极短素材边界处理）；现有及新增单元测试全绿，最终成片通过响度、真峰值与采样数校验；override 路径、9:16 画幅与跨版本失效策略按既定口径通过单测验证 |
+| 3. 母版后置包装验收 | 从 `versions/<v>/final.mp4` 开始，按推荐串联顺序试跑 `overlay.py` / `graphics.py`（带 `--font-file` / `--lang zh` / `--write-ass`；国内交付省略 `--platform` 按需传 `--margin`）、`audio.py --music --music-loop --duck --music-fade-out` 生成 `deliverables/v<v>/` 产物（每一步以上一步的输出为输入，只做单项时直接以母版为输入），`loudness.py` 复测并在超标时以 `-I -15 --tp -2` 归一化（无损拷贝视频轨），`check.py` 验收并确认视频规格合规时跳过多余 `export.py` 重编码 | 交付件实测响度符合 `-16 ~ -14 LUFS`、真峰值 `≤ -1 dBTP`、旁白清晰；含原生音效样片经听验确认闪避效果（主音轨电平可由音效触发，并非旁白识别）；`deliverables/v<v>/` 无散落 `_gfx.ass` 中间文件（`drawtext` 路径下不强求 `inspections/` 必存 `.ass`）；串联叠层未丢失前序图层；仅响度超标时未触发多余视频重编码；`versions/<v>/final.mp4` 哈希保持不变 |
+| 4. `dove.py` 原生回哺 | 建立短音频（含现有 `test_audio_timeline.py` 的 0.97s 零采样误差用例）、含静音与原生混音可复现样本及单遍基线，评估带边界处理的 2-pass `loudnorm`，仅在基线对照证明收益且不破坏时间轴后实施（显式传回第一遍测量值、保留采样数，附单元测试），可选附带先缩放再拼图的 `preview-grid.png`（带 `-frames:v 1` 与短片边界处理）与字幕安全区可配置评估；同时在 `minimax.py::make_assets()` 中评估加固 `clip-overrides.json`：把 override 路径限制到 `clips/overrides/`、补齐 9:16 画幅校验，并明确 `confirmed_revision` 校验与“仅重做其他镜头时沿用旧 `attempt-id`”的策略（显式重签或按镜头窗口/配置失效） | 产出基线与两遍实测对照（含测量值、实际 `linear`/`dynamic` 模式及静音/极短素材边界处理）；现有及新增单元测试全绿，最终成片实测响度、真峰值与采样数，异常素材不达标时明确报告而非保证全部通过；override 路径、9:16 画幅与跨版本失效策略按既定口径通过单测验证 |
