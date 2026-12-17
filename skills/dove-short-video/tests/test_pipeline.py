@@ -139,7 +139,7 @@ class PipelineTests(unittest.TestCase):
                     }})
                     mm.make_assets(task)
                 # 闭环：make_assets 的产物交给 dove.py prepare / render
-                subprocess.run([sys.executable,script,'prepare','demo','--assets',str(task/'assets.json'),'--accept-duration'],cwd=root,check=True,stdout=subprocess.DEVNULL)
+                subprocess.run([sys.executable,script,'prepare','demo','--assets',str(task/'assets.json')],cwd=root,check=True,stdout=subprocess.DEVNULL)
                 subprocess.run([sys.executable,script,'render','demo','--font','Sans'],cwd=root,check=True,stdout=subprocess.DEVNULL)
                 manifest=read(task/'manifest.json')
                 self.assertEqual(manifest['state'],'完成')
@@ -181,11 +181,8 @@ class PipelineTests(unittest.TestCase):
             subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=c=green:s=180x320:r=30:d=5','-c:v','libx264','-pix_fmt','yuv420p',str(mp4)],check=True)
             assets_path=root/'assets.json'
             atomic(assets_path,{'shots':[{'id':'s01','audio':'media/s01.wav','clips':['media/s01.mp4'],'cues':[{'text':'你好世界。','start':0,'end':3.8}]}]})
-            # 4 秒低于 30 秒，应暂停而非写 prepared.json
             subprocess.run([sys.executable,script,'prepare','demo','--assets',str(assets_path)],cwd=root,check=True,stdout=subprocess.DEVNULL)
-            self.assertEqual(read(root/'outputs'/'demo'/'manifest.json')['state'],'暂停')
-            # 接受时长并渲染
-            subprocess.run([sys.executable,script,'prepare','demo','--assets',str(assets_path),'--accept-duration'],cwd=root,check=True,stdout=subprocess.DEVNULL)
+            self.assertEqual(read(root/'outputs'/'demo'/'manifest.json')['state'],'素材已准备')
             subprocess.run([sys.executable,script,'render','demo','--font','Sans'],cwd=root,check=True,stdout=subprocess.DEVNULL)
             manifest=read(root/'outputs'/'demo'/'manifest.json')
             self.assertEqual(manifest['state'],'完成')

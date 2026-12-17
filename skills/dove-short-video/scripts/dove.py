@@ -117,7 +117,18 @@ def default_new_video_audio(draft):
     if not isinstance(shots, list) or not shots or not all(isinstance(s, dict) for s in shots):
         return  # validate_draft reports malformed shots.
     count = len(shots)
-    target = settings.setdefault("target_seconds", 6 * count)
+    if "target_seconds" not in settings:
+        # Rough draft timing at four characters per second for native audio.
+        cursor = 0
+        rows = []
+        for shot in shots:
+            length = len(str(shot.get("narration", "")).strip())
+            end = cursor + min(15, max(4, (length + 3) // 4))
+            rows.append({"id": shot.get("id"), "window": f"{cursor}–{end} 秒"})
+            cursor = end
+        settings.update(target_seconds=cursor, sound_design={"shots": rows})
+        return
+    target = settings["target_seconds"]
     if type(target) is not int or not 4 * count <= target <= 15 * count:
         fail("target_seconds must allow 4–15 seconds per native-audio shot")
     settings["sound_design"] = {"shots": [
@@ -496,7 +507,6 @@ def main():
     a = sub.add_parser("prepare")
     a.add_argument("task")
     a.add_argument("--assets", required=True)
-    a.add_argument("--accept-duration", action="store_true")
     a = sub.add_parser("render")
     a.add_argument("task")
     a.add_argument("--font", required=True)
@@ -602,17 +612,9 @@ def main():
                 )
                 total_samples += samples
             total = total_samples / AUDIO_RATE
-            if not 30 <= total <= 60 and not args.accept_duration:
-                m.update(state="暂停", duration_seconds=total)
-                atomic(manifest_path, m)
-                print(
-                    f"暂停：配音总长 {total:.3f} 秒；确认继续后重新运行并加 --accept-duration。"
-                )
-                return
             data = {
                 "confirmed_revision": m["confirmed_revision"],
                 "duration": total,
-                "duration_accepted": not 30 <= total <= 60,
                 "shots": rows,
             }
             atomic(p / "prepared.json", data)

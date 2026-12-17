@@ -144,7 +144,7 @@ python3 skills/dove-short-video/scripts/dove.py prepare "$TASK" --assets "output
 python3 skills/dove-short-video/scripts/dove.py render "$TASK" --font "<字体>"
 ```
 
-总时长超出 30–60 秒且用户已明确继续时，`prepare` 加 `--accept-duration`。
+成片时长按任务需求确定。
 
 ## 3. 节点 3：单镜重做后的回归比对
 

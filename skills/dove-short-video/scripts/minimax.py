@@ -535,19 +535,6 @@ def sound_windows(draft):
     return windows
 
 
-def duration_approval_payload(p, m, d, windows):
-    hashes = {
-        s["id"]: fingerprint(
-            p / "audio" / f"{attempt_id_for(p, 'tts', s['id'])}.mp3"
-        )
-        for s in d["shots"]
-    }
-    payload = {"revision": m["confirmed_revision"], "audio_sha256": hashes}
-    if windows:
-        payload["sound_windows"] = windows
-    return payload
-
-
 def build_plan(p):
     m, d = confirmed(p)
     windows = sound_windows(d)
@@ -951,24 +938,8 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
     shot = next((s for s in d["shots"] if s["id"] == shot_id), None)
     if not shot:
         raise Stop("分镜 ID 不存在")
-    windows = sound_windows(d)
-    narration_total = audio_total(p, d)
-    total = sum(windows.values()) if windows else narration_total
-    if not 30 <= total <= 60:
-        approval = p / "duration-approval.json"
-        expected = (
-            duration_approval_payload(p, m, d, windows) if approval.exists() else None
-        )
-        if not approval.exists() or read(approval) != expected:
-            status(
-                p,
-                "暂停",
-                current_step="等待超出目标时长的继续决定",
-                duration_seconds=total,
-            )
-            raise Stop(
-                f"配音 {total:.3f} 秒，超出 30–60 秒；必须先记录用户对该确认版本的继续决定"
-            )
+    sound_windows(d)
+    audio_total(p, d)
     if not 4 <= seconds <= 15:
         raise Stop("视频请求时长须为 4–15 秒")
     part_count = 1
@@ -1164,8 +1135,6 @@ def main():
     q = sub.add_parser("poll")
     q.add_argument("task")
     q.add_argument("attempt")
-    q = sub.add_parser("accept-duration")
-    q.add_argument("task")
     q = sub.add_parser("plan")
     q.add_argument("task")
     q = sub.add_parser("assets")
@@ -1216,20 +1185,6 @@ def main():
             make_assets(p)
         elif args.command == "recover-tts":
             recover_tts(p, args.shot)
-        else:
-            m, d = confirmed(p)
-            windows = sound_windows(d)
-            narration_total = audio_total(p, d)
-            total = sum(windows.values()) if windows else narration_total
-            atomic(
-                p / "duration-approval.json",
-                duration_approval_payload(p, m, d, windows),
-            )
-            status(p, "生成中", current_step="已确认配音时长", duration_seconds=total)
-            print(
-                f'已记录版本 {m["confirmed_revision"]} 的目标时长 {total:.3f} 秒继续决定'
-            )
-
 
 if __name__ == "__main__":
     try:
