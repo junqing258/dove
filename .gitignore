@@ -11,3 +11,5 @@ __pycache__/
 
 # 生成任务产物（草稿、素材、成片等）
 outputs/
+
+projects/
