@@ -4,6 +4,8 @@
 
 `dove.py` 与 `minimax.py` 仍是唯一的状态、账本与母版来源；`ffmpeg-skill` 只在下面四个节点提供无状态的本地媒体原子能力。未安装时自动跳过，主流程不受影响。
 
+工具生成的联系表和测量结果作为[主模型审核](model-review.md)的证据，由主模型结合实际播放作出结论并写入 `reviews/`。伴生工具缺席只跳过工具调用，不能跳过审核；主模型无法查看或试听时记录缺失项并暂停对应验收。修片、单镜重做或包装后，审核记录须绑定新文件及其 SHA-256；旧结论不能直接沿用到修改后的文件。
+
 ```text
 文字分镜确认 → 配音/规划/视频生成
   ├─ 节点 1 片段与母版视觉验收      look.py / check.py
@@ -81,6 +83,8 @@ python3 "$FFMPEG_SKILL/scripts/check.py" "outputs/$TASK/versions/$V/final.mp4" \
 - 无视觉能力的 Agent 必须说明“未做像素级视觉检查”，并把 PNG 与 MP4 交给人工。
 
 ## 2. 节点 2：本地修片救镜
+
+含原生人声时，调用 `cut.py` 或 `fit.py --method trim` 前先按[句尾与剪切点](workflow.md#句尾与剪切点)核对源音轨，尤其是计划结束点之后的声音。可用 `silence.py INPUT --list` 定位停顿候选。默认沿用真实动作和原生环境声直接切镜，不人为冻结末帧。只有剧情明确需要定格时才用 `freeze.py INPUT --mode extend --duration SECONDS`，并回放片尾确认没有静音断层。
 
 适用：开头/结尾冗余静止帧、动作后半段漂移但前半段可用、轻微快慢放对齐旁白、末帧短暂定格。先按 `references/workflow.md#运镜设计与验收` 判断偏差是否属于可本地修正。
 
