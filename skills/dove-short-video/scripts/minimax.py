@@ -17,8 +17,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import bailian
 import volcengine
-from config import load_config, load_minimax_base, load_volcengine_config
+from config import (
+    load_bailian_config,
+    load_config,
+    load_minimax_base,
+    load_volcengine_config,
+)
 from dove import (
     AUDIO_BYTES_PER_FRAME,
     AUDIO_RATE,
@@ -178,6 +184,18 @@ def ensure_settings(p, cfg):
             tts_max_cny_per_character_millionths=300,
             tts_afp_per_10000_characters=1350,
         )
+    elif selected == "bailian":
+        try:
+            model = bailian.choose_model(d.get("settings", {}), existing)
+            voice = bailian.choose_voice(d.get("settings", {}), existing)
+        except bailian.BailianError as exc:
+            raise Stop(str(exc)) from None
+        settings.update(
+            tts_provider="bailian",
+            model_tts=model,
+            voice=voice,
+            tts_rate_millionths_per_char=bailian.TTS_RATE,
+        )
     elif selected != "minimax":
         raise Stop("不支持的音频服务商")
     else:
@@ -185,6 +203,16 @@ def ensure_settings(p, cfg):
         if not isinstance(voice, str) or not voice.strip():
             raise Stop("MiniMax 音色 ID 无效")
         settings["voice"] = voice
+    video_provider = d.get("settings", {}).get("video_provider", "minimax")
+    if video_provider not in ("minimax", "bailian"):
+        raise Stop("不支持的视频服务商")
+    if video_provider == "bailian":
+        settings.update(
+            video_provider="bailian",
+            video_model="wan2.7",
+            resolution="720P",
+            video_rate_millionths_per_second=bailian.VIDEO_RATE,
+        )
     if path.exists():
         if read(path) != settings:
             raise Stop("确认版本生成设置不一致")
@@ -249,6 +277,8 @@ def tts(p, shot_id, cfg, retry_unknown=False):
     selected = d.get("settings", {}).get("tts_provider", "minimax")
     if selected == "volcengine":
         return volcengine_tts(p, shot, m, d)
+    if selected == "bailian":
+        return bailian_tts(p, shot, m, d, retry_unknown)
     if selected != "minimax":
         raise Stop("不支持的音频服务商")
     snapshot = p / "confirmed" / f"{m['confirmed_revision']}.settings.json"
@@ -276,6 +306,15 @@ def tts(p, shot_id, cfg, retry_unknown=False):
         "output_format": "hex",
         "language_boost": "Chinese",
     }
+    # MiniMax speech-2.8 系列支持情绪参数；仅当分镜显式给出 emotion 时提交。
+    emotion = shot.get("emotion")
+    if emotion is not None:
+        if emotion not in {
+            "happy", "sad", "angry", "fearful", "disgusted",
+            "surprised", "calm", "fluent",
+        }:
+            raise Stop("MiniMax 情绪参数无效：" + str(emotion))
+        body["voice_setting"]["emotion"] = emotion
     old = attempt_for(p, "tts", shot_id)
     if old:
         if not retry_unknown or old['state'] != 'unknown':
@@ -432,6 +471,87 @@ def volcengine_tts(p, shot, manifest, draft):
         raise
 
 
+def bailian_tts(p, shot, manifest, draft, retry_unknown=False):
+    cfg = load_bailian_config(ROOT)
+    snapshot = p / "confirmed" / f"{manifest['confirmed_revision']}.settings.json"
+    frozen = read(snapshot) if snapshot.exists() else {}
+    try:
+        model = bailian.choose_model(draft.get("settings", {}), frozen)
+        voice = bailian.choose_voice(draft.get("settings", {}), frozen)
+        body = bailian.tts_payload(
+            shot["narration"], voice, model, instruction=shot.get("voice_direction")
+        )
+    except bailian.BailianError as exc:
+        raise Stop(str(exc)) from None
+    old = attempt_for(p, "tts", shot["id"])
+    if old:
+        if not retry_unknown or old["state"] != "unknown":
+            raise Stop(f"该配音已有尝试 {old['id']}（{old['state']}）；禁止重复付费提交")
+        path = p / "unknown-retry-authorization.json"
+        authorization = read(path) if path.exists() else {"attempt_ids": []}
+        if old["id"] not in authorization["attempt_ids"]:
+            authorization["attempt_ids"].append(old["id"])
+            atomic(path, authorization)
+    # 每个汉字最多计 2 个计费字符，其余最多 1 个；按每字符上限预留。
+    ceiling = max(1, 2 * len(shot["narration"])) * bailian.TTS_RATE
+    aid = reserve(
+        p,
+        BATCH,
+        TASK_LIMIT,
+        "tts",
+        shot["id"],
+        digest(body),
+        ceiling,
+        manifest["confirmed_revision"],
+        retry_of=old["id"] if old else None,
+    )
+    status(p, "生成中", current_step=f"百炼配音 {shot['id']}", attempt_id=aid)
+    try:
+        audio, rows, usage, request_id = bailian.synthesize(cfg, body)
+        if (
+            type(usage) is not int
+            or usage <= 0
+            or usage * bailian.TTS_RATE > ceiling
+        ):
+            raise Stop("配音用量无法核对，保留预留")
+        if not audio:
+            raise Stop("配音音频为空，保留预留")
+        audio_path = p / "audio" / f"{aid}.mp3"
+        binary_atomic(audio_path, audio)
+        atomic(p / "audio" / f"{aid}.subtitle", rows)
+        atomic(
+            p / "audio" / f"{aid}.json",
+            {
+                "attempt_id": aid,
+                "shot_id": shot["id"],
+                "provider": "bailian_tts",
+                "model": model,
+                "voice": voice,
+                "audio": str(audio_path),
+                "request_id": request_id,
+                "usage_characters": usage,
+            },
+        )
+        length = duration(audio_path)
+        update(p, BATCH, aid, state="settled", actual=usage * bailian.TTS_RATE)
+        status(p, "生成中", current_step=f"百炼配音 {shot['id']} 完成")
+        print(
+            json.dumps(
+                {
+                    "attempt": aid,
+                    "shot": shot["id"],
+                    "duration": length,
+                    "usage_characters": usage,
+                    "request_id": request_id,
+                },
+                ensure_ascii=False,
+            )
+        )
+    except Exception:
+        cleanup_attempt(p, aid, f"百炼配音 {shot['id']}", "暂停")
+        raise
+
+
 def recover_tts(p, shot_id):
     confirmed(p)
     a = attempt_for(p, "tts", shot_id)
@@ -453,6 +573,31 @@ def recover_tts(p, shot_id):
         elif a["state"] not in ("settled", "completed_unsettled"):
             raise Stop("配音尝试状态不支持恢复")
         status(p, "生成中", current_step=f"已恢复火山配音 {shot_id}")
+        return
+    if meta.get("provider") == "bailian_tts":
+        if not (p / "audio" / f"{a['id']}.subtitle").exists():
+            raise Stop("时间戳素材缺失，保留预留")
+        usage = meta.get("usage_characters")
+        if (
+            type(usage) is not int
+            or usage <= 0
+            or usage * bailian.TTS_RATE > a["reserved"]
+        ):
+            raise Stop("配音用量不可核验")
+        duration(audio_path)
+        if a["state"] in ("reserved", "unknown"):
+            update(
+                p, BATCH, a["id"], state="settled", actual=usage * bailian.TTS_RATE
+            )
+        elif a["state"] != "settled":
+            raise Stop("配音尝试状态不支持恢复")
+        status(p, "生成中", current_step=f"已恢复百炼配音 {shot_id}")
+        print(
+            json.dumps(
+                {"shot": shot_id, "attempt": a["id"], "subtitle_saved": True},
+                ensure_ascii=False,
+            )
+        )
         return
     usage = meta.get("usage_characters")
     if (
@@ -535,23 +680,52 @@ def sound_windows(draft):
     return windows
 
 
-def build_plan(p):
+def read_voice_assets(path, draft, windows):
+    assets = read(path)
+    if not windows or assets.get("revision") != draft["revision"]:
+        raise Stop("分轨人声须对应当前已确认的原生音效时间窗")
+    rows = assets["shots"]
+    if [row["id"] for row in rows] != list(windows):
+        raise Stop("分轨人声与确认分镜的顺序不符")
+    for row, shot in zip(rows, draft["shots"], strict=True):
+        audio = Path(row["audio"])
+        length = duration(audio)
+        if not 0 < length <= windows[shot["id"]]:
+            raise Stop("分轨人声时长超出已确认窗口：" + shot["id"])
+        cues = row["cues"]
+        if "".join(cue["text"] for cue in cues) != shot["narration"]:
+            raise Stop("分轨人声字幕与确认原文不符：" + shot["id"])
+        previous_end = 0.0
+        for cue in cues:
+            start, end = cue["start"], cue["end"]
+            if not previous_end <= start < end <= length:
+                raise Stop("分轨人声字幕时间无效：" + shot["id"])
+            previous_end = end
+    return {row["id"]: row for row in rows}
+
+
+def build_plan(p, voice_assets=None):
     m, d = confirmed(p)
     windows = sound_windows(d)
     # 始终先校验全部分镜配音已完成，避免原生音效模式下短路跳过状态检查。
-    narration_total = audio_total(p, d)
+    external = read_voice_assets(voice_assets, d, windows) if voice_assets else {}
+    narration_total = 0 if external else audio_total(p, d)
     total = sum(windows.values()) if windows else narration_total
     shots = []
     for shot in d["shots"]:
-        aid = attempt_id_for(p, "tts", shot["id"])
-        audio = p / "audio" / f"{aid}.mp3"
-        subtitle = p / "audio" / f"{aid}.subtitle"
-        if not subtitle.exists():
-            raise Stop("缺少时间戳文件：" + shot["id"])
-        try:
-            cues = map_cues(shot["narration"], read(subtitle), duration(audio))
-        except (AlignmentError, ValueError, KeyError, TypeError) as exc:
-            raise Stop(f"字幕需人工核对 {shot['id']}: {exc}") from None
+        if external:
+            row = external[shot["id"]]
+            audio, cues = row["audio"], row["cues"]
+        else:
+            aid = attempt_id_for(p, "tts", shot["id"])
+            audio = p / "audio" / f"{aid}.mp3"
+            subtitle = p / "audio" / f"{aid}.subtitle"
+            if not subtitle.exists():
+                raise Stop("缺少时间戳文件：" + shot["id"])
+            try:
+                cues = map_cues(shot["narration"], read(subtitle), duration(audio))
+            except (AlignmentError, ValueError, KeyError, TypeError) as exc:
+                raise Stop(f"字幕需人工核对 {shot['id']}: {exc}") from None
         if windows:
             length = windows[shot["id"]]
             if duration(audio) > length:
@@ -575,8 +749,10 @@ def build_plan(p):
         "total_duration": total,
         "shots": shots,
     }
+    if external:
+        plan["external_voice_assets"] = True
     path = p / "video-plan.json"
-    if path.exists() and any(
+    if path.exists() and (p / "budget.json").exists() and any(
         a["kind"] == "video" for a in read(p / "budget.json")["attempts"].values()
     ):
         old = read(path)
@@ -933,21 +1109,56 @@ def add_shot_images(body, draft, shot, part_number, part_count):
         body["content"][0]["text"] += f"。画面构图和场景参考图{number}，按文字要求呈现动作。"
 
 
+def bailian_video_body(draft, shot, seconds, part_number, part_count):
+    settings = draft.get("settings", {})
+    prompt = draft["visual_style"] + "。" + shot["prompt"]
+    if settings.get("generate_audio") is True:
+        prompt += "。声音仅有上述动作及环境音效，无人声、无配乐。"
+    endpoints = [
+        role
+        for role in ("first_frame", "last_frame")
+        if role in shot and shot[role] is not None
+    ]
+    if shot.get("storyboard") is not None:
+        raise Stop("阿里云百炼视频暂不支持分镜图参考，请改用首帧/尾帧或切换服务商")
+    if reference_image(draft, shot["id"]):
+        raise Stop("阿里云百炼视频暂不支持角色参考图，请改用首帧/尾帧或切换服务商")
+    media = []
+    if endpoints:
+        if part_count != 1:
+            raise Stop("阿里云百炼首帧/尾帧视频暂不支持多片段计划")
+        if "last_frame" in endpoints and "first_frame" not in endpoints:
+            raise Stop("阿里云百炼图生视频提供尾帧时必须同时提供首帧")
+        for role in endpoints:
+            item = image_item(shot[role], role)
+            media.append({"type": role, "url": item["image_url"]["url"]})
+    elif settings.get("storyboard_required") is True:
+        raise Stop("阿里云百炼视频需要首帧或尾帧图片：" + shot["id"])
+    try:
+        return bailian.video_payload(prompt, seconds, media=media or None)
+    except bailian.BailianError as exc:
+        raise Stop(str(exc)) from None
+
+
 def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
     m, d = confirmed(p)
     shot = next((s for s in d["shots"] if s["id"] == shot_id), None)
     if not shot:
         raise Stop("分镜 ID 不存在")
     sound_windows(d)
-    audio_total(p, d)
+    provider = d.get("settings", {}).get("video_provider", "minimax")
+    if provider not in ("minimax", "bailian"):
+        raise Stop("不支持的视频服务商")
     if not 4 <= seconds <= 15:
         raise Stop("视频请求时长须为 4–15 秒")
     part_count = 1
     plan_path = p / "video-plan.json"
+    plan = read(plan_path) if plan_path.exists() else None
+    if not plan or plan.get("external_voice_assets") is not True:
+        audio_total(p, d)
     if d.get("settings", {}).get("generate_audio") is True and not plan_path.exists():
         raise Stop("请先按确认的声音时间窗生成计划")
-    if plan_path.exists():
-        plan = read(plan_path)
+    if plan is not None:
         if plan["revision"] != m["confirmed_revision"]:
             raise Stop("视频计划与确认版本不符")
         planned = next((x for x in plan["shots"] if x["id"] == shot_id), None)
@@ -966,19 +1177,24 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
             raise Stop("需要先生成多片段计划")
         if seconds < math.ceil(required):
             raise Stop("画面不足以覆盖配音")
-    body = {
-        "model": "MiniMax-H3-Lite",
-        "content": [
-            {"type": "text", "text": d["visual_style"] + "。" + shot["prompt"]}
-        ],
-        "resolution": "768P",
-        "duration": seconds,
-        "ratio": "9:16",
-        "generate_audio": d.get("settings", {}).get("generate_audio") is True,
-    }
-    if body["generate_audio"]:
-        body["content"][0]["text"] += "。声音仅有上述动作及环境音效，无人声、无配乐。"
-    add_shot_images(body, d, shot, part_number, part_count)
+    if provider == "bailian":
+        body = bailian_video_body(d, shot, seconds, part_number, part_count)
+        video_rate = bailian.VIDEO_RATE
+    else:
+        body = {
+            "model": "MiniMax-H3-Lite",
+            "content": [
+                {"type": "text", "text": d["visual_style"] + "。" + shot["prompt"]}
+            ],
+            "resolution": "768P",
+            "duration": seconds,
+            "ratio": "9:16",
+            "generate_audio": d.get("settings", {}).get("generate_audio") is True,
+        }
+        if body["generate_audio"]:
+            body["content"][0]["text"] += "。声音仅有上述动作及环境音效，无人声、无配乐。"
+        add_shot_images(body, d, shot, part_number, part_count)
+        video_rate = RATES["h3_lite_second"]
     old = attempt_for(p, "video", f"{shot_id}-{part_number}")
     if old:
         if not redo:
@@ -991,8 +1207,8 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
             body
         ):
             raise Stop("重做需要已确认的新提示词版本；禁止重复提交")
-        if not m.get("latest_success"):
-            raise Stop("重做要求保留已有成功版本")
+        if not m.get("latest_success") and not (p / "clips" / f"{old['id']}.mp4").is_file():
+            raise Stop("重做要求保留已有成功版本或原始片段")
     elif redo:
         raise Stop("没有可重做的原片段")
     aid = reserve(
@@ -1002,13 +1218,19 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
         "video",
         f"{shot_id}-{part_number}",
         digest(body),
-        seconds * RATES["h3_lite_second"],
+        seconds * video_rate,
         m["confirmed_revision"],
     )
     status(p, "生成中", current_step=f"视频 {shot_id}", attempt_id=aid)
     try:
-        result = request(cfg, "POST", "/v2/video_generation", body)
-        remote = str(result.get("task_id") or "")
+        if provider == "bailian":
+            result = bailian.request(
+                cfg, "POST", bailian.VIDEO_PATH, body, async_job=True
+            )
+            remote = str((result.get("output") or {}).get("task_id") or "")
+        else:
+            result = request(cfg, "POST", "/v2/video_generation", body)
+            remote = str(result.get("task_id") or "")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote):
             raise Stop("提交响应未包含有效远端任务 ID")
         update(p, BATCH, aid, state="submitted", remote_id=remote)
@@ -1024,7 +1246,101 @@ def video(p, shot_id, seconds, cfg, part_number=1, redo=False):
         raise
 
 
-def poll(p, aid, cfg):
+def video_provider_for_revision(p, revision):
+    path = p / "confirmed" / f"{revision}.json"
+    if not path.exists():
+        return "minimax"
+    provider = (read(path).get("settings") or {}).get("video_provider", "minimax")
+    if provider not in ("minimax", "bailian"):
+        raise Stop("不支持的视频服务商")
+    return provider
+
+
+def validate_video(path, expect_audio, usage):
+    try:
+        media = probe(path)
+        streams = media.get("streams") or []
+        stream = next((x for x in streams if x.get("codec_type") == "video"), None)
+        if not stream or not stream.get("height"):
+            raise Stop("视频缺少有效画面轨道；请检查素材")
+        if abs(stream["width"] / stream["height"] - 9 / 16) > 0.01:
+            raise Stop("视频不是竖屏 9:16；请检查素材")
+        if expect_audio and not any(x.get("codec_type") == "audio" for x in streams):
+            raise Stop("原生音效视频缺少音轨；请检查素材")
+        if duration(path) + 0.05 < usage:
+            raise Stop("视频时长不足；请检查素材")
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError:
+        raise Stop("视频无法完整解码；保留素材并暂停") from None
+
+
+def poll_bailian(p, aid, a, cfg, path, meta_path):
+    if time.time() - a["created_at"] > 86400 and not path.exists():
+        if a["state"] == "submitted":
+            update(p, BATCH, aid, state="unknown")
+        status(p, "结果未知", current_step="百炼远端查询已超过一天")
+        raise Stop("已超过一天查询窗口，保留预留")
+    result = bailian.request(
+        cfg,
+        "GET",
+        bailian.TASK_PATH + urllib.parse.quote(a["remote_id"], safe=""),
+    )
+    output = result.get("output") or {}
+    state = output.get("task_status")
+    if state in ("PENDING", "RUNNING"):
+        print(json.dumps({"attempt": aid, "status": state}))
+        return
+    if state != "SUCCEEDED":
+        if a["state"] == "submitted":
+            update(p, BATCH, aid, state="unknown")
+        status(p, "结果未知", current_step="百炼视频任务终态需核对")
+        raise Stop(f"远端状态 {state}，保留预留")
+    url = output.get("video_url")
+    usage = result.get("usage") or {}
+    seconds = usage.get("output_video_duration", usage.get("duration"))
+    if (
+        not url
+        or not isinstance(seconds, (int, float))
+        or isinstance(seconds, bool)
+        or not math.isfinite(seconds)
+        or seconds <= 0
+    ):
+        raise Stop("视频结果或计费用量缺失，保留预留")
+    actual = math.ceil(seconds * bailian.VIDEO_RATE)
+    if actual > a["reserved"]:
+        raise Stop("实际用量超出预留，暂停核对")
+    meta = {
+        "attempt_id": aid,
+        "remote_id": a["remote_id"],
+        "url": url,
+        "output_seconds": seconds,
+    }
+    atomic(meta_path, meta)
+    raw = download(url)
+    binary_atomic(path, raw)
+    draft_path = p / "confirmed" / f"{a['revision']}.json"
+    expect_audio = (
+        draft_path.exists()
+        and (read(draft_path).get("settings") or {}).get("generate_audio") is True
+    )
+    validate_video(path, expect_audio, seconds)
+    if a["state"] in ("submitted", "unknown"):
+        update(p, BATCH, aid, state="settled", actual=actual)
+    status(p, "生成中", current_step="视频下载完成")
+    print(
+        json.dumps(
+            {"attempt": aid, "path": str(path), "output_seconds": seconds},
+            ensure_ascii=False,
+        )
+    )
+
+
+def poll(p, aid, cfg, provider=None):
     if not (p / "budget.json").exists():
         raise Stop("尝试不存在或没有可查询的远端任务 ID")
     a = read(p / "budget.json")["attempts"].get(aid)
@@ -1040,6 +1356,11 @@ def poll(p, aid, cfg):
                 ensure_ascii=False,
             )
         )
+        return
+    if provider is None:
+        provider = video_provider_for_revision(p, a["revision"])
+    if provider == "bailian":
+        poll_bailian(p, aid, a, cfg, path, meta_path)
         return
     if time.time() - a["created_at"] > 7 * 86400 and not path.exists():
         if a["state"] == "submitted":
@@ -1088,26 +1409,7 @@ def poll(p, aid, cfg):
         draft_path.exists()
         and (read(draft_path).get("settings") or {}).get("generate_audio") is True
     )
-    try:
-        media = probe(path)
-        streams = media.get("streams") or []
-        stream = next((x for x in streams if x.get("codec_type") == "video"), None)
-        if not stream or not stream.get("height"):
-            raise Stop("视频缺少有效画面轨道；请检查素材")
-        if abs(stream["width"] / stream["height"] - 9 / 16) > 0.01:
-            raise Stop("视频不是竖屏 9:16；请检查素材")
-        if expect_audio and not any(x.get("codec_type") == "audio" for x in streams):
-            raise Stop("原生音效视频缺少音轨；请检查素材")
-        if duration(path) + 0.05 < usage:
-            raise Stop("视频时长不足；请检查素材")
-        subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-    except subprocess.CalledProcessError:
-        raise Stop("视频无法完整解码；保留素材并暂停") from None
+    validate_video(path, expect_audio, usage)
     if a["state"] in ("submitted", "unknown"):
         update(p, BATCH, aid, state="settled", actual=actual)
     status(p, "生成中", current_step="视频下载完成")
@@ -1137,6 +1439,7 @@ def main():
     q.add_argument("attempt")
     q = sub.add_parser("plan")
     q.add_argument("task")
+    q.add_argument("--voice-assets", type=Path, help="已校对的分轨人声 WAV 和字幕时间轴")
     q = sub.add_parser("assets")
     q.add_argument("task")
     q = sub.add_parser("reconcile")
@@ -1154,14 +1457,36 @@ def main():
             print(json.dumps({"reconciled": reconcile(p, BATCH, TASK_LIMIT)}))
             return
         if args.command == "poll":
-            cfg = load_config(ROOT)
-            setup(cfg)
-            poll(p, args.attempt, cfg)
+            base_cfg = {"base": load_minimax_base(ROOT)}
+            setup(base_cfg)
+            attempt = (
+                read(p / "budget.json")["attempts"].get(args.attempt)
+                if (p / "budget.json").exists()
+                else None
+            )
+            provider = (
+                video_provider_for_revision(p, attempt["revision"])
+                if attempt and attempt.get("kind") == "video"
+                else "minimax"
+            )
+            cfg = (
+                load_bailian_config(ROOT)
+                if provider == "bailian"
+                else load_config(ROOT)
+            )
+            poll(p, args.attempt, cfg, provider)
             return
         if args.command == "video":
-            cfg = load_config(ROOT)
-            setup(cfg)
-            ensure_settings(p, cfg)
+            base_cfg = {"base": load_minimax_base(ROOT)}
+            setup(base_cfg)
+            ensure_settings(p, base_cfg)
+            m = read(p / "manifest.json")
+            provider = video_provider_for_revision(p, m["confirmed_revision"])
+            cfg = (
+                load_bailian_config(ROOT)
+                if provider == "bailian"
+                else load_config(ROOT)
+            )
             video(p, args.shot, args.seconds, cfg, args.part, args.redo)
             return
         if args.command == "tts":
@@ -1169,7 +1494,7 @@ def main():
             selected = d.get("settings", {}).get("tts_provider", "minimax")
             cfg = (
                 {"base": load_minimax_base(ROOT)}
-                if selected == "volcengine"
+                if selected in ("volcengine", "bailian")
                 else load_config(ROOT)
             )
             setup(cfg)
@@ -1180,7 +1505,7 @@ def main():
         setup(base_cfg)
         ensure_settings(p, base_cfg)
         if args.command == "plan":
-            build_plan(p)
+            build_plan(p, args.voice_assets)
         elif args.command == "assets":
             make_assets(p)
         elif args.command == "recover-tts":

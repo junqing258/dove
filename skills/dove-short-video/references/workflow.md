@@ -6,7 +6,7 @@
 
 1. 为每镜按下方“运镜设计与验收”设计画面与运动，并写入 `prompt`。`init TASK --draft FILE` 从 JSON 保存草稿。草稿字段为 `revision`（正整数）、`input_mode`（`topic` 或 `original`）、`original_input`、`title`、`visual_style` 和 `shots`。每镜为 `{ "id": "s01", "narration": "...", "prompt": "..." }`。原文模式下所有镜的 narration 按顺序拼接必须与 original_input 完全一致。更新草稿再次使用 init，revision 必须增加。
 2. 展示草稿并取得明确确认后，`confirm TASK` 固定快照。配置、声音和渲染参数应写在草稿的 `settings` 内；同版本快照不可变。此命令不会产生素材或请求网络。
-3. 按下方“静态分镜图”准备并确认每镜图片，保存含图片路径和摘要的新版本草稿并确认。然后为每镜准备配音音频和至少一个视频片段，并建立素材描述 JSON：`{"shots":[{"id":"s01","audio":"path.wav","clips":["path.mp4"],"cues":[{"text":"原文短句","start":0,"end":2.1}]}]}`。配音音频必须由已配置的高质量 TTS（MiniMax 或火山引擎 Agent Plan，经 `minimax.py tts` 生成）产出，或采用用户明确提供的录音/高质量音频；禁止使用操作系统自带 TTS（如 macOS `say`、Windows SAPI、`espeak` 等低质量语音）生成配音、试听或降级替代，TTS 不可用、缺密钥或失败时直接暂停并向用户说明。路径相对于工作区。cues 是人工核对过的镜内秒数，文本按顺序拼接必须完全等于确认解说词；每句最多两行；字幕显示时省去每条字幕末尾的标点，句内标点和原始 cues 保留。脚本不会猜测词级时间戳。
+3. 按下方“静态分镜图”准备并确认每镜图片，保存含图片路径和摘要的新版本草稿并确认。然后为每镜准备配音音频和至少一个视频片段，并建立素材描述 JSON：`{"shots":[{"id":"s01","audio":"path.wav","clips":["path.mp4"],"cues":[{"text":"原文短句","start":0,"end":2.1}]}]}`。配音音频必须由已配置的高质量 TTS（MiniMax、火山引擎 Agent Plan 或阿里云百炼 CosyVoice，经 `minimax.py tts` 生成）产出，或采用用户明确提供的录音/高质量音频；禁止使用操作系统自带 TTS（如 macOS `say`、Windows SAPI、`espeak` 等低质量语音）生成配音、试听或降级替代，TTS 不可用、缺密钥或失败时直接暂停并向用户说明。路径相对于工作区。cues 是人工核对过的镜内秒数，文本按顺序拼接必须完全等于确认解说词；每句最多两行；字幕显示时省去每条字幕末尾的标点，句内标点和原始 cues 保留。脚本不会猜测词级时间戳。
 4. `prepare TASK --assets FILE` 以 ffprobe 测音频，并按累计时间量化帧，生成时间轴。素材描述必须包含已确认的全部分镜且顺序相同。每段画面需覆盖对应区间；多个片段按顺序使用。
 5. `render TASK --font FONT` 生成新产出版本的字幕和 MP4，检查轨道、编码、尺寸、帧率、时长并全片解码，成功才更新最近成功路径。指定已安装且可合法使用的中文字体名，人工检查字幕安全区及画面质量。渲染失败不会覆盖旧成片。成功后会尽力生成 `versions/<v>/preview-grid.png` 联系表，失败只警告。
 
@@ -32,7 +32,7 @@ MiniMax 首次生成（国内站按量试跑）：使用 `python3 skills/dove-sh
 
 新视频默认在生成每个动态镜头时一并生成动作音和环境声。将发声动作、声音和触发时机写入该镜的 prompt，随文字分镜展示：
 
-1. 为每个发声角色确定稳定 ID、音色或声音来源、情绪和说话方式；逐镜列出角色、原文台词、与旁白的先后关系以及字幕。所有旁白和角色配音须使用高质量语音合成服务（如 MiniMax TTS、火山引擎 Agent Plan TTS）或用户提供的录音/高质量音频；严禁使用操作系统自带 TTS（如 macOS `say`、Windows SAPI、`espeak` 等低质量系统语音）生成配音、试听或兜底替代，接口不可用时暂停并报告用户。不要把角色台词拼进 `narration` 后声称已有多角色音色：当前 `narration` 是单一音色的旁白。未接入唇形同步时不承诺口型精确匹配。
+1. 为每个发声角色确定稳定 ID、音色或声音来源、情绪和说话方式；逐镜列出角色、原文台词、与旁白的先后关系以及字幕。所有旁白和角色配音须使用高质量语音合成服务（如 MiniMax TTS、火山引擎 Agent Plan TTS、阿里云百炼 CosyVoice TTS）或用户提供的录音/高质量音频；严禁使用操作系统自带 TTS（如 macOS `say`、Windows SAPI、`espeak` 等低质量系统语音）生成配音、试听或兜底替代，接口不可用时暂停并报告用户。不要把角色台词拼进 `narration` 后声称已有多角色音色：当前 `narration` 是单一音色的旁白。未接入唇形同步时不承诺口型精确匹配。
 2. 逐镜列出音效类型、触发的画面动作、预计镜内时间或对应事件、素材来源；按需要规划环境声和背景音乐。默认优先尝试视频模型原生生成与画面配合的环境声和动作音效；需要稳定角色音色或准确台词时，规划单独配音。具体声音及同步效果以样片试听为准。时间标记先作为创作计划，生成视频后以实际画面和配音核对。用户提供的音频与外部素材记录路径及使用许可；未知许可时先核实使用范围。
 3. 在草稿中保存声音规划并让用户与分镜一起确认，至少包含角色及其音色、逐镜对白和音效清单；变更台词、角色声音或全片声音风格时保存新版并重新展示确认。单旁白搭配原生音效时，确认稿须设置 settings.generate_audio=true、整数 target_seconds 及 sound_design.shots；每镜填写 id 和连续的整数秒 window（如“0–10 秒”）。每镜 4–15 秒，旁白须在镜内结束。
 4. MiniMax H3 接口的 `generate_audio=true` 可请求有声音视频；参考 [官方视频生成文档](https://platform.minimax.cn/docs/guides/video-generation)。启用后，`minimax.py` 按确认的镜头窗口生成计划并预留视频费用，`assets` 同步裁切画面与原生音轨，将原生声音在旁白出现时压低并生成逐镜混音 WAV，再由 `dove.py` 合成。素材缺少原生音轨时裁切失败。显式设置 generate_audio=false 可制作纯旁白视频。新任务未指定时间窗时 init 会平分目标时长，未指定目标时长时按各镜旁白每秒约 4 字估算草稿时长，遵循原生音频接口单镜限制。优先依据动作和台词长度设计时间窗。制作多轨成片前还须验证逐角色配音、独立音效素材、时间轴、字幕和预算记录。不得将单旁白渲染标记为完成已确认的声音需求；缺少实现时保留草稿并报告具体缺口。
@@ -92,6 +92,13 @@ MiniMax 首次生成（国内站按量试跑）：使用 `python3 skills/dove-sh
 3. 配音和时间轴准备好后，先生成并下载一个能清楚看到角色正面、造型和服装的代表镜头；检查它是否符合已确认造型。可用时将该镜头作为人工比较基准，后续逐镜生成并比较面部、体型、头饰、服装和道具，记录差异。代表镜头不可用时暂停扩大生成，报告问题并与用户讨论按预算重做或调整方案。遵守已有重做次数与账本约束。
 4. 合成前复查所有含角色的片段及相邻切换。如果存在明显人物漂移、面部变形或服装变化，报告具体镜头；在可用重做额度内按确认流程修正，无法修正则交付时明确说明。自动编码验证不能代替视觉检查。
 
+## 跨镜衔接与固定背景
+
+1. 为重复出现的角色沿用已确认的造型参考和文字设定，逐镜核对脸部、耳朵、体型、服装、配色及显著道具；因剧情变化的造型单独记录。根据实际视频接口选择可用的角色参考、首帧或尾帧，不假定所有接口支持同时使用；只有首帧可用时，将角色造型画入首帧并在提示词中明确约束。参考图只能降低漂移，不能保证一致。
+2. 对连续动作，记录每镜负责的动作及其开始、结束状态：人物位置、姿势、视线，道具及门窗状态，以及机位和构图。动作只分配给应发生的镜头；例如上一镜敲门结束，下一镜从敲门后的状态继续，不再重复敲门。合理时将上一镜实际末帧或共同确认的交接图作为下一镜首帧参考，并核实所用接口能否真正约束首帧。计划切换景别或时间跳跃时明确记录，不强求像素一致。
+3. 固定场景需要角色移动时，优先评估固定背景与人物局部动画、遮罩或分层合成是否能实现；需使用生成视频时，在实际提示词中明确固定机位、背景静止、动作主体和运动范围。不要通过移动整幅画面模拟人物后退；有意运镜除外。
+4. 每镜生成后对照已确认造型与参考画面检查全程，尤其查看出入画、开门、遮挡解除和动作中段；再连播前后镜头，检查位置、姿态、动作次数和节奏，以及房屋边缘、门窗等固定背景是否跳动、缩放或变形。记录镜头 ID、时间点和偏差。明显漂移或衔接错误须按既有审核、确认和预算流程修正并复审，无法修正时说明具体限制，不将未通过的片段作为合格素材继续制作。
+
 ## 火山引擎 Agent Plan 配音
 
 在草稿的 `settings` 中设置 `{"tts_provider":"volcengine","voice_gender":"female"}` 或 `voice_gender: "male"`，展示并确认后按已有 `minimax.py tts TASK SHOT` 流程生成。女声默认 `zh_male_sophie_uranus_bigtts`，男声默认 `zh_male_shaonianzixin_uranus_bigtts`；显式设置 `voice` 时以该音色 ID 为准。省略设置时使用 MiniMax；每个确认版本固定其服务商和音色。设置根目录 `.env` 中的 `VOLCENGINE_API_KEY`，或通过同名环境变量注入专属 Key。Agent Plan TTS 使用专属接口 `https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional`、资源 ID `seed-tts-2.0`，不得切换到普通按量接口。
@@ -99,3 +106,17 @@ MiniMax 首次生成（国内站按量试跑）：使用 `python3 skills/dove-sh
 火山配音成功后保留账单待核状态，记录 AFP 用量估计、响应使用量与日志 ID；人民币按公开超额后付费上界预留并计入同一批次预算，最终费用以平台账单为准。超时、错误或响应不完整保留预留并阻止重复提交。结果有音频但缺少时间戳时保留素材并暂停以人工核对字幕。现有任务更换全局音色须确认新版，且仅在用户明确批准后于任务目录写入 `revoice-authorization.json`（`{"revision": N, "shot_ids": ["s01", ...]}`）才允许对指定确认版本逐镜重配一次，且仍受同一预算账本约束、不得绕过账本。
 
 接口、计费和音色支持见 [Agent Plan 语音模型](https://console.volcengine.com/ark/region:cn-beijing/docs/agent-plan-personal-voice-model)、[HTTP 接口](https://docs.volcengine.com/docs/doubao-voice/http-chunked-sse-unidirectional-streaming-v3?lang=zh)、[AFP 抵扣](https://docs.volcengine.com/docs/ark/agent-plan-personal-afp-credits-billing-rules?lang=zh)、[超额后付费](https://docs.volcengine.com/docs/ark/agent-plan-personal-over-quota-postpaid-rules?lang=zh)。
+
+## 阿里云百炼配音与视频
+
+在草稿 `settings` 中设置 `{"tts_provider":"bailian"}` 使用百炼 CosyVoice 配音，设置 `{"video_provider":"bailian"}` 使用百炼万相视频；两者可独立或同时启用，展示并确认后仍按 `minimax.py tts / video / poll` 流程执行，共用任务锁与批次预算账本。省略时沿用 MiniMax。每个确认版本固定服务商、模型、音色和费率快照。
+
+- **配音**：默认模型 `cosyvoice-v3-flash`，女声默认 `longwan_v3`，男声默认 `longanyang`；可用 `settings.voice` 指定系统或复刻音色，用 `settings.tts_model` 指定同系列模型。分镜 `voice_direction` 作为 `input.instruction` 传入（仅支持指令的音色生效）。脚本以 SSE 流式请求获取音频块和字级时间戳，并保存为逐镜字幕时间轴；缺少时间戳或终态时按既有流程暂停核对。计费按计费字符（汉字 2、其他 1），单价快照 1 元/万字符，按每字最多 2 个计费字符预留并使用接口返回的 `usage.characters` 结算。
+- **视频**：文生视频使用 `wan2.7-t2v`，提供首帧/尾帧时使用 `wan2.7-i2v-2026-04-25`，720P 竖屏 9:16，按 0.6 元/秒预留与结算。图生视频支持 `first_frame` 与可选的 `last_frame`（仅单片段计划），首尾帧图片以 Base64 Data URI 提交；暂不支持 `storyboard`、`settings.character_reference` 参考图和首尾帧多片段计划，遇到时暂停并提示改用首帧/尾帧或切换服务商。万相 2.7 输出有声视频；`generate_audio=false` 时成片合成阶段丢弃原生音轨。远端任务查询窗口为 24 小时，状态与用量缺失或终态异常时保留预留并暂停，不得自动重提。
+- **配置与文档**：在根目录 `.env` 或进程环境设置 `DASHSCOPE_API_KEY`（可选 `DASHSCOPE_API_BASE`，仅允许官方国内/国际 HTTPS 站点）。接口与计费细节见 [百炼 API 约定](bailian-api.md)。
+
+### 交互式 Review 预览
+
+成功渲染后会尽力生成 Review 页面，路径为 `outputs/<task>/reviews/v<版本>/page/index.html`；生成失败不影响成片。已有成片可运行 `python3 skills/dove-short-video/scripts/dove.py review <task>` 重新生成。需要项目内安装的 `ffmpeg-skill`。在浏览器打开页面后可查看片段、成片、时间线及字幕，选择项目并编辑字幕文字或填写意见，再复制修改指令交给 Agent。页面编辑只是审阅意见，不会修改确认稿、素材或成片；须按本工作流确认并重新渲染。新渲染版本保存独立的 `prepared.json` 快照；旧版本没有快照时，只有确认版本一致才使用当前准备记录，并显示时间线可能不一致的警告。
+
+渲染需要带 `ass` 滤镜的 FFmpeg。系统 FFmpeg 缺少该滤镜时，Dove 会尝试 `outputs/.tools/ffmpeg/bin/ffmpeg`，并在两者均不可用时提前报错。该目录属于本地环境，不随仓库分发；其他机器可安装含 libass 的 FFmpeg（例如 macOS 的 `ffmpeg-full`）并放在 `PATH` 前面。

@@ -18,6 +18,36 @@ class APITests(unittest.TestCase):
         atomic(self.p/'confirmed'/'1.json',{'revision':1,'visual_style':'风格','shots':[{'id':'s1','narration':'测试文字。','prompt':'移动'}]})
         mm.setup(self.cfg)
     def tearDown(self): mm.BATCH=self.old_batch; self.tmp.cleanup()
+
+    def test_external_dialogue_plan_validates_cues_and_binds_audio_before_submission(self):
+        draft_path = self.p / "confirmed/1.json"
+        draft = read(draft_path)
+        draft["settings"] = {
+            "generate_audio": True,
+            "target_seconds": 8,
+            "sound_design": {"shots": [{"id": "s1", "window": "0–8 秒"}]},
+        }
+        atomic(draft_path, draft)
+        audio = self.p / "voice.wav"
+        audio.write_bytes(b"verified original dialogue")
+        assets = self.p / "voice-assets.json"
+        rows = [{"id": "s1", "audio": str(audio),
+                 "cues": [{"text": "测试文字。", "start": 1, "end": 2}]}]
+        atomic(assets, {"revision": 1, "shots": rows})
+        with lock(self.p), patch.object(mm, "duration", return_value=8):
+            mm.build_plan(self.p, assets)
+            self.assertEqual(read(self.p / "video-plan.json")["shots"][0]["audio_sha256"],
+                             mm.fingerprint(audio))
+            audio.write_bytes(b"changed after planning")
+            with patch.object(mm, "request") as request:
+                with self.assertRaisesRegex(mm.Stop, "配音发生变化"):
+                    mm.video(self.p, "s1", 8, self.cfg)
+                request.assert_not_called()
+            rows[0]["cues"][0]["text"] = "字幕不一致。"
+            atomic(assets, {"revision": 1, "shots": rows})
+            with self.assertRaisesRegex(mm.Stop, "字幕与确认原文不符"):
+                mm.build_plan(self.p, assets)
+
     def test_confirmed_minimax_voice_is_used_and_frozen(self):
         draft=read(self.p/'confirmed'/'1.json')
         draft['settings']={'voice':'Chinese_radient_storyteller_nv1'}

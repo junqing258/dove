@@ -171,8 +171,11 @@ def validate_draft(d):
         if not isinstance(settings, dict):
             fail("settings must be an object")
         provider = settings.get("tts_provider")
-        if provider is not None and provider not in ("minimax", "volcengine"):
+        if provider is not None and provider not in ("minimax", "volcengine", "bailian"):
             fail("invalid settings.tts_provider")
+        video_provider = settings.get("video_provider")
+        if video_provider is not None and video_provider not in ("minimax", "bailian"):
+            fail("invalid settings.video_provider")
         gender = settings.get("voice_gender")
         if gender is not None and gender not in ("male", "female"):
             fail("invalid settings.voice_gender")
@@ -494,6 +497,25 @@ def run(cmd, cwd=None):
     )
 
 
+def require_ass_filter():
+    local = ROOT / "outputs" / ".tools" / "ffmpeg" / "bin" / "ffmpeg"
+    for binary in ("ffmpeg", str(local)):
+        if binary != "ffmpeg" and not local.is_file():
+            continue
+        try:
+            result = subprocess.run(
+                [binary, "-hide_banner", "-filters"],
+                check=True, capture_output=True, text=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        if re.search(r"^\s*[.A-Z|]{2,3}\s+ass\s", result.stdout, re.MULTILINE):
+            if binary != "ffmpeg":
+                os.environ["PATH"] = str(local.parent) + os.pathsep + os.environ.get("PATH", "")
+            return
+    fail("FFmpeg 缺少 ASS 字幕滤镜；请安装包含 libass 的 FFmpeg（macOS 可使用 ffmpeg-full），并将其 bin 目录置于 PATH 前面")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -510,6 +532,11 @@ def main():
     a = sub.add_parser("render")
     a.add_argument("task")
     a.add_argument("--font", required=True)
+    a.add_argument("--size", type=int, default=56, help="字幕字号，默认 56")
+    a.add_argument("--outline", type=int, default=4, help="字幕描边宽度，默认 4")
+    a.add_argument("--margin-v", type=int, default=240, help="字幕底部边距，默认 240")
+    a = sub.add_parser("review", help="为最新成片生成交互式 Review 页面")
+    a.add_argument("task")
     args = parser.parse_args()
     p = task_path(args.task)
     manifest_path = p / "manifest.json"
@@ -522,7 +549,23 @@ def main():
             if manifest_path.exists()
             else {"task_id": args.task, "state": "待确认", "latest_success": None}
         )
-        if args.cmd == "init":
+        if args.cmd == "review":
+            from review import build_review
+            latest = m.get("latest_success") or {}
+            version = latest.get("version")
+            if not isinstance(version, int) or version < 1:
+                fail("没有可预览的成功成片")
+            snapshot = p / "versions" / str(version) / "prepared.json"
+            legacy = not snapshot.is_file()
+            if legacy:
+                snapshot = p / "prepared.json"
+                if not snapshot.is_file() or read(snapshot).get("confirmed_revision") != latest.get("confirmed_revision"):
+                    fail("历史成片缺少对应的时间轴快照，无法可靠生成预览")
+                print("警告：历史版本缺少渲染快照，当前时间轴可能与成片不一致。", file=sys.stderr)
+            page = build_review(p, version, read(snapshot), duration, probe, ROOT, legacy)
+            print(json.dumps({"review": str(page), "legacy_timeline": legacy}, ensure_ascii=False))
+            return
+        elif args.cmd == "init":
             d = read(args.draft)
             previous = p / "draft.json"
             if not previous.exists():
@@ -625,6 +668,7 @@ def main():
         elif args.cmd == "render":
             if m.get("state") == "待确认" or not m.get("prepared"):
                 fail("prepare confirmed assets first")
+            require_ass_filter()
             data = read(p / m["prepared"])
             if data["confirmed_revision"] != m["confirmed_revision"]:
                 fail("prepared confirmation mismatch")
@@ -639,11 +683,14 @@ def main():
                 version += 1
             out = p / "versions" / str(version)
             out.mkdir(parents=True)
+            atomic(out / "prepared.json", data)
             font = args.font
             if any(c in font for c in ",\n\r"):
                 fail("invalid font")
+            if not (1 <= args.size <= 500 and 0 <= args.outline <= 50 and 0 <= args.margin_v <= 1000):
+                fail("invalid subtitle style")
             header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-            header += f"Style: Default,{font},56,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,96,96,240,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            header += f"Style: Default,{font},{args.size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,{args.outline},0,2,96,96,{args.margin_v},1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
             for row in data["shots"]:
                 for c in row["cues"]:
                     text = (
@@ -852,6 +899,12 @@ def main():
                 preview_grid(out / "final.mp4", out / "preview-grid.png")
             except Exception as e:  # noqa: BLE001 - best effort, must not fail render
                 print("警告：联系表生成失败：" + str(e), file=sys.stderr)
+            try:
+                from review import build_review
+                page = build_review(p, version, data, duration, probe, ROOT)
+                print("Review: " + str(page), file=sys.stderr)
+            except Exception as e:  # noqa: BLE001 - review is optional
+                print("警告：Review 页面生成失败：" + str(e), file=sys.stderr)
         print(json.dumps(m, ensure_ascii=False, indent=2))
 
 
