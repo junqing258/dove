@@ -16,6 +16,14 @@
 - 计费：按输入计费字符数（中文 1 字计 2，其他 1），`cosyvoice-v3-flash` 单价 1 元/万字符（1e-4 元/字符）。脚本按每个字符最多 2 个计费字符预留上限，结算采用响应返回的 `usage.characters`，实际超过预留即暂停。
 - 结果未知或响应不完整时保留预留并阻止重复提交；仅用户明确接受重复计费风险后，才允许写入 `unknown-retry-authorization.json` 并使用 `tts ... --retry-unknown`。
 
+### CosyVoice SSML、多音字与实测经验
+
+- **已验证稳定解说组合**：中文科普/技术解说场景实测 `model="cosyvoice-v2"` + `voice="longxiaochun_v2"`（龙小春）清晰稳定，建议 `speech_rate=0.90`、`volume=55`、`AudioFormat.WAV_44100HZ_MONO_16BIT`。
+- **SSML 多音字锁音**：通过 `dashscope` SDK（`dashscope.audio.tts_v2.SpeechSynthesizer`）调用时，将文本用 `<speak>...</speak>` 包裹即可自动启用 SSML，使用 `<phoneme alphabet="py" ph="..."></phoneme>`（声调数字 `1–5`、空格分隔）锁定中文多音字，例如：
+  - `<phoneme alphabet="py" ph="qu4 chong2">去重</phoneme>`、`<phoneme alphabet="py" ph="diao4 yong4">调用</phoneme>`、`<phoneme alphabet="py" ph="diao4">调</phoneme>接口`
+  - `<phoneme alphabet="py" ph="wei1 tiao2">微调</phoneme>`、`<phoneme alphabet="py" ph="tiao2 gao1">调高</phoneme>`、`<phoneme alphabet="py" ph="bing4 xing2">并行</phoneme>`、`<phoneme alphabet="py" ph="can2 cha1">残差</phoneme>`
+- **中英混读与尾部保护**：长英文术语若读糊可试拆词空格（如 `Trans former`），并避免把英文词直接放在整句末尾收尾以防尾音杂音/幻觉；原始合成音频严禁做尾部 `silenceremove`，保留完整波形仅补 `apad=pad_dur=0.12`，最后统一做 `loudnorm=I=-16:TP=-1.5:LRA=9` 并逐句试听复核。
+
 ## 视频：万相 2.7
 
 - 端点：`POST https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis`，请求头增加 `X-DashScope-Async: enable`；查询：`GET https://dashscope.aliyuncs.com/api/v1/tasks/{task_id}`。
