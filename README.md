@@ -24,7 +24,7 @@ outputs/<task-id>/                本地任务产物（不入库）
 克隆仓库后在根目录运行一次 `./install.sh`，它会挂载 skill 软链接、检查 Python/FFmpeg 依赖并生成 `.env` 模板（可重复执行）：
 
 ```bash
-git clone -b feat/bailian-provider https://github.com/junqing258/dove.git
+git clone https://github.com/junqing258/dove.git
 cd dove && ./install.sh
 ```
 
