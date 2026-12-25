@@ -13,20 +13,33 @@ skills/dove-short-video/          Skill 源码
   references/                     工作流、MiniMax API 约定
   scripts/                        草稿、账本、配置等脚本
   tests/                          单元测试
-.agents/skills/dove-short-video   Skill 的符号链接（指向 skills/）
+.claude/skills/dove-short-video   Skill 的符号链接（Claude Code 使用）
+.agents/skills/dove-short-video   Skill 的符号链接（Codex 等使用）
+install.sh                        一键准备运行环境
 outputs/<task-id>/                本地任务产物（不入库）
 ```
 
+## 安装
+
+克隆仓库后在根目录运行一次 `./install.sh`，它会挂载 skill 软链接、检查 Python/FFmpeg 依赖并生成 `.env` 模板（可重复执行）：
+
+```bash
+git clone -b feat/bailian-provider https://github.com/junqing258/dove.git
+cd dove && ./install.sh
+```
+
+也可以直接让 Agent 执行：「克隆 https://github.com/junqing258/dove.git 到当前目录，运行 ./install.sh，然后告诉我需要填哪些密钥」。
+
 ## 使用方式
 
-1. 在支持 Skills 的工作区（如 Codex）中显式调用 `$dove-short-video`。
+1. 在支持 Skills 的工作区（如 Claude Code、Codex）中显式调用 `$dove-short-video`。
 2. 提供主题或已有文案，审阅并确认分镜草稿。
 3. 确认后按工作流生成配音、画面与成片；中断后可凭任务 ID 续做。
 4. 未得到明确确认前不会生成付费素材。
 
 ## 配置
 
-在项目根目录创建 `.env`（已被 `.gitignore` 忽略）：
+`./install.sh` 会从 `.env.example` 生成 `.env`（已被 `.gitignore` 忽略），按需填写：
 
 ```bash
 MINIMAX_API_KEY=你的密钥

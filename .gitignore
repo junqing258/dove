@@ -13,3 +13,5 @@ __pycache__/
 outputs/
 
 projects/
+# 本地 Python 虚拟环境（install.sh 回退安装时创建）
+.venv/
